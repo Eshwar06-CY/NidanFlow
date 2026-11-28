@@ -1,0 +1,130 @@
+from typing import Optional
+
+from google import genai
+from google.genai import types
+
+from config import settings
+from schemas.consultation import GeminiClinicalExtraction
+from schemas.speaker import RoleAttributedSegment
+from services.clinical.base import ClinicalExtractorProvider
+from services.exceptions import (
+    ProviderAuthError,
+    ProviderNotConfiguredError,
+    ProviderRateLimitError,
+    ProviderResponseError,
+    ProviderTimeoutError,
+)
+
+CLINICAL_EXTRACTION_SYSTEM_PROMPT = """You are a clinical documentation extraction assistant for NidanFlow.
+Follow these strict clinical safety rules:
+1. Extract information ONLY from the provided consultation transcript.
+2. NEVER invent medicines that were not explicitly spoken.
+3. NEVER infer or guess missing dosages.
+4. NEVER infer or guess missing medication durations.
+5. NEVER convert a provisional assessment into a confirmed diagnosis.
+6. DO NOT generate new treatment recommendations.
+7. Preserve doctor corrections and self-corrections (use the latest corrected value).
+8. Flag ambiguous medicine names in low_confidence_fields and set confidence_status to NEEDS_REVIEW.
+9. Flag ambiguous numerical values (e.g., unclear dosage, duration, or vitals) in low_confidence_fields.
+10. Mark uncertain or incomplete clinical information for doctor review with clarification_required=true.
+11. If any field is unavailable or uncertain, return null (or empty list) rather than guessing.
+12. For patient_summary_kn, patient_summary_hi, and patient_summary_en, write a short, warm, simple explanation of ONLY the spoken doctor instructions (no new medicines or advice).
+13. When role-attributed segments are provided ([segment_id | speaker_id | ROLE=...]), strictly enforce role boundaries:
+   - DOCTOR segments may populate clinical_assessment, doctor_measured vitals, current prescription items, diet/lifestyle advice, and follow-up.
+   - PATIENT segments may populate chief_complaint, symptom_duration, medical_history, historical_medications, allergies, and patient_reported vitals. Patient-mentioned or historical medications must NEVER enter current prescription.
+   - CAREGIVER segments may populate caregiver_context and medical_history, NEVER current prescription or doctor orders.
+   - UNKNOWN segments must NEVER be silently attributed to DOCTOR; list any clinically relevant unassigned statements in unassigned_clinical_flags.
+   - Retain source_segment_ids, source_speaker_id, source_role, and attribution_status in provenance for prescriptions and attributed vitals. If the doctor explicitly says they are NOT prescribing a previously mentioned medication, do NOT include it in prescription."""
+
+
+class GeminiClinicalExtractor(ClinicalExtractorProvider):
+    """Google Gen AI SDK clinical extractor using Pydantic structured output."""
+
+    def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
+        self.api_key = (api_key if api_key is not None else settings.GEMINI_API_KEY).strip()
+        self.model = (model if model is not None else settings.GEMINI_MODEL).strip() or "gemini-3.8-flash"
+
+    @staticmethod
+    def format_role_attributed_prompt(
+        transcript: str,
+        detected_language: str,
+        role_attributed_segments: Optional[list[RoleAttributedSegment]] = None,
+    ) -> str:
+        if role_attributed_segments:
+            lines = []
+            for seg in role_attributed_segments:
+                ts = (
+                    f"{seg.start_time:.2f}s-{seg.end_time:.2f}s"
+                    if seg.start_time is not None and seg.end_time is not None
+                    else "time-unavailable"
+                )
+                spk = seg.speaker_id or "unidentified"
+                lines.append(
+                    f"[{seg.segment_id} | {ts} | {spk} | ROLE={seg.assigned_role.value} | STATUS={seg.attribution_status.value}] {seg.text}"
+                )
+            formatted_segments = "\n".join(lines)
+            return (
+                f"Detected language: {detected_language}\n"
+                f"Role-attributed consultation segments (clinician-confirmed mapping):\n"
+                f"{formatted_segments}"
+            )
+        return (
+            f"Detected language: {detected_language}\n"
+            f"Consultation transcript:\n{transcript.strip()}"
+        )
+
+    async def extract(
+        self,
+        transcript: str,
+        detected_language: str,
+        role_attributed_segments: Optional[list[RoleAttributedSegment]] = None,
+    ) -> GeminiClinicalExtraction:
+        if not self.api_key:
+            raise ProviderNotConfiguredError(
+                "GEMINI_API_KEY is not configured. Set GEMINI_API_KEY in the backend environment to enable clinical extraction."
+            )
+
+        if not transcript or not transcript.strip():
+            raise ProviderResponseError("Cannot extract clinical data from an empty transcript.")
+
+        client = genai.Client(
+            api_key=self.api_key,
+            http_options=types.HttpOptions(timeout=int(settings.PROVIDER_TIMEOUT_SECONDS * 1000)),
+        )
+        prompt = self.format_role_attributed_prompt(
+            transcript=transcript,
+            detected_language=detected_language,
+            role_attributed_segments=role_attributed_segments,
+        )
+
+        try:
+            response = client.models.generate_content(
+                model=self.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=CLINICAL_EXTRACTION_SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                    response_schema=GeminiClinicalExtraction,
+                    temperature=0.1,
+                ),
+            )
+        except Exception as exc:
+            message = str(exc).lower()
+            if "api key" in message or "unauthorized" in message or "permission" in message or "401" in message or "403" in message:
+                raise ProviderAuthError("Gemini API authentication failed. Check GEMINI_API_KEY.") from exc
+            if "429" in message or "quota" in message or "rate" in message:
+                raise ProviderRateLimitError("Gemini API rate limit exceeded. Please retry shortly.") from exc
+            if "timeout" in message or "timed out" in message or "deadline_exceeded" in message or "504" in message:
+                raise ProviderTimeoutError("Gemini clinical extraction request timed out.") from exc
+            if "503" in message or "unavailable" in message or "high demand" in message:
+                raise ProviderResponseError("Gemini model is temporarily experiencing high demand (HTTP 503). Please retry.") from exc
+            raise ProviderResponseError("Gemini clinical extraction failed.") from exc
+
+        raw_text = getattr(response, "text", None)
+        if not raw_text:
+            raise ProviderResponseError("Gemini returned an empty response.")
+
+        try:
+            return GeminiClinicalExtraction.model_validate_json(raw_text)
+        except Exception as exc:
+            raise ProviderResponseError("Gemini returned malformed structured clinical output.") from exc
