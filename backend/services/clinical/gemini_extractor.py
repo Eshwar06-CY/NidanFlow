@@ -1,11 +1,17 @@
+import logging
+import time
 from typing import Optional
 
 from google import genai
 from google.genai import types
 
 from config import settings
-from schemas.consultation import GeminiClinicalExtraction
-from schemas.speaker import RoleAttributedSegment
+from schemas.consultation import (
+    FieldProvenanceEntry,
+    GeminiClinicalExtraction,
+    GeminiClinicalExtractionResponse,
+)
+from schemas.speaker import ClinicalProvenance, RoleAttributedSegment
 from services.clinical.base import ClinicalExtractorProvider
 from services.exceptions import (
     ProviderAuthError,
@@ -14,6 +20,8 @@ from services.exceptions import (
     ProviderResponseError,
     ProviderTimeoutError,
 )
+
+logger = logging.getLogger(__name__)
 
 CLINICAL_EXTRACTION_SYSTEM_PROMPT = """You are a clinical documentation extraction assistant for NidanFlow.
 Follow these strict clinical safety rules:
@@ -97,6 +105,14 @@ class GeminiClinicalExtractor(ClinicalExtractorProvider):
             role_attributed_segments=role_attributed_segments,
         )
 
+        logger.info(
+            "Initiating Gemini clinical extraction: model=%s, transcript_chars=%d, segments_count=%d",
+            self.model,
+            len(transcript),
+            len(role_attributed_segments) if role_attributed_segments else 0,
+        )
+        start_time = time.perf_counter()
+
         try:
             response = client.models.generate_content(
                 model=self.model,
@@ -104,12 +120,20 @@ class GeminiClinicalExtractor(ClinicalExtractorProvider):
                 config=types.GenerateContentConfig(
                     system_instruction=CLINICAL_EXTRACTION_SYSTEM_PROMPT,
                     response_mime_type="application/json",
-                    response_schema=GeminiClinicalExtraction,
+                    response_schema=GeminiClinicalExtractionResponse,
                     temperature=0.1,
                 ),
             )
         except Exception as exc:
+            duration_ms = int((time.perf_counter() - start_time) * 1000)
             message = str(exc).lower()
+            logger.error(
+                "Gemini extraction API error after %d ms: model=%s, error_type=%s, error_message=%s",
+                duration_ms,
+                self.model,
+                type(exc).__name__,
+                str(exc),
+            )
             if "api key" in message or "unauthorized" in message or "permission" in message or "401" in message or "403" in message:
                 raise ProviderAuthError("Gemini API authentication failed. Check GEMINI_API_KEY.") from exc
             if "429" in message or "quota" in message or "rate" in message:
@@ -118,13 +142,58 @@ class GeminiClinicalExtractor(ClinicalExtractorProvider):
                 raise ProviderTimeoutError("Gemini clinical extraction request timed out.") from exc
             if "503" in message or "unavailable" in message or "high demand" in message:
                 raise ProviderResponseError("Gemini model is temporarily experiencing high demand (HTTP 503). Please retry.") from exc
+            if "additionalproperties" in message or "schema" in message:
+                raise ProviderResponseError(f"Gemini API schema rejection: {type(exc).__name__}.") from exc
             raise ProviderResponseError("Gemini clinical extraction failed.") from exc
+
+        duration_ms = int((time.perf_counter() - start_time) * 1000)
+        logger.info(
+            "Gemini extraction response received in %d ms: model=%s",
+            duration_ms,
+            self.model,
+        )
 
         raw_text = getattr(response, "text", None)
         if not raw_text:
             raise ProviderResponseError("Gemini returned an empty response.")
 
         try:
-            return GeminiClinicalExtraction.model_validate_json(raw_text)
+            wire_response = GeminiClinicalExtractionResponse.model_validate_json(raw_text)
         except Exception as exc:
+            logger.error("Gemini structured output failed wire schema validation: %s", type(exc).__name__)
             raise ProviderResponseError("Gemini returned malformed structured clinical output.") from exc
+
+        provenance_dict: dict[str, ClinicalProvenance] = {}
+        for entry in wire_response.field_provenance:
+            fn = entry.field_name.strip() if entry.field_name else ""
+            if not fn:
+                logger.error("Encountered empty field_name in Gemini field_provenance entry.")
+                raise ProviderResponseError("Gemini returned invalid field provenance with an empty field_name.")
+            if fn in provenance_dict:
+                logger.error("Duplicate field_name '%s' detected in Gemini field_provenance.", fn)
+                raise ProviderResponseError(f"Gemini returned duplicate field provenance for field: '{fn}'.")
+            provenance_dict[fn] = entry.provenance
+
+        return GeminiClinicalExtraction(
+            chief_complaint=wire_response.chief_complaint,
+            vernacular_transcript=wire_response.vernacular_transcript,
+            english_transcript=wire_response.english_transcript,
+            symptom_duration=wire_response.symptom_duration,
+            vitals_detected=wire_response.vitals_detected,
+            clinical_assessment=wire_response.clinical_assessment,
+            prescription=wire_response.prescription,
+            patient_advice=wire_response.patient_advice,
+            patient_summary_kn=wire_response.patient_summary_kn,
+            patient_summary_hi=wire_response.patient_summary_hi,
+            patient_summary_en=wire_response.patient_summary_en,
+            low_confidence_fields=wire_response.low_confidence_fields,
+            missing_fields=wire_response.missing_fields,
+            clarification_required=wire_response.clarification_required,
+            source_evidence=wire_response.source_evidence,
+            historical_medications=wire_response.historical_medications,
+            allergies=wire_response.allergies,
+            medical_history=wire_response.medical_history,
+            caregiver_context=wire_response.caregiver_context,
+            unassigned_clinical_flags=wire_response.unassigned_clinical_flags,
+            field_provenance=provenance_dict,
+        )

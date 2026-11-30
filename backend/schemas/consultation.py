@@ -1,5 +1,5 @@
 from typing import Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from schemas.prescription import (
     ExtractedPrescriptionItem,
@@ -14,8 +14,23 @@ from schemas.speaker import (
 )
 
 
+class FieldProvenanceEntry(BaseModel):
+    """Gemini-compatible wire representation of field-level clinical provenance."""
+
+    field_name: str = Field(..., min_length=1, description="Field name (e.g. chief_complaint, clinical_assessment)")
+    provenance: ClinicalProvenance
+
+    @field_validator("field_name")
+    @classmethod
+    def validate_field_name(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("field_name must not be empty or whitespace only")
+        return s
+
+
 class GeminiClinicalExtraction(BaseModel):
-    """Pydantic schema enforced on Gemini structured clinical extraction."""
+    """Pydantic schema for structured clinical extraction with dictionary provenance."""
 
     chief_complaint: Optional[str] = None
     vernacular_transcript: Optional[str] = None
@@ -38,6 +53,12 @@ class GeminiClinicalExtraction(BaseModel):
     caregiver_context: list[str] = Field(default_factory=list)
     unassigned_clinical_flags: list[str] = Field(default_factory=list)
     field_provenance: dict[str, ClinicalProvenance] = Field(default_factory=dict)
+
+
+class GeminiClinicalExtractionResponse(GeminiClinicalExtraction):
+    """Gemini-compatible wire response schema for structured extraction."""
+
+    field_provenance: list[FieldProvenanceEntry] = Field(default_factory=list)
 
 
 class ClinicalNoteOut(BaseModel):
