@@ -1,7 +1,8 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from config import settings
 from db.session import database_configured, dispose_database_engine, verify_runtime_db_role
@@ -36,6 +37,35 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Legacy Release 1 unauthenticated route prefixes (QA2-SEC-002)
+_LEGACY_R1_PREFIXES = (
+    "/api/transcribe",
+    "/api/synthesize",
+    "/api/process-consultation",
+    "/api/consultations",
+)
+
+
+@app.middleware("http")
+async def security_and_legacy_gate_middleware(request: Request, call_next):
+    path = request.url.path
+    # QA2-SEC-002: Fail closed on legacy R1 endpoints when not explicitly enabled for demo/dev/test
+    if not settings.ENABLE_LEGACY_R1_ROUTES and any(
+        path == prefix or path.startswith(prefix + "/") for prefix in _LEGACY_R1_PREFIXES
+    ):
+        response = JSONResponse(
+            status_code=403,
+            content={"detail": "Legacy Release 1 endpoints are disabled in this environment."},
+        )
+    else:
+        response = await call_next(request)
+
+    # QA-SEC-002: Baseline HTTP security headers (preserve route-specific Cache-Control)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 app.include_router(health_router)
 app.include_router(auth_router)

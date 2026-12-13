@@ -56,6 +56,20 @@ class Settings:
     AUTH_COOKIE_SECURE: bool = os.getenv("AUTH_COOKIE_SECURE", "false").strip().lower() in ("1", "true", "yes")
     AUTH_COOKIE_SAMESITE: str = os.getenv("AUTH_COOKIE_SAMESITE", "lax").strip().lower() or "lax"
 
+    # Authentication rate limiting (QA2-SEC-001)
+    AUTH_RATE_LIMIT_ENABLED: bool = os.getenv("AUTH_RATE_LIMIT_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+    AUTH_RATE_LIMIT_WINDOW_SECONDS: int = max(10, int(os.getenv("AUTH_RATE_LIMIT_WINDOW_SECONDS", "60")))
+    AUTH_RATE_LIMIT_IP_MAX: int = max(1, int(os.getenv("AUTH_RATE_LIMIT_IP_MAX", "20")))
+    AUTH_RATE_LIMIT_ACCOUNT_MAX: int = max(1, int(os.getenv("AUTH_RATE_LIMIT_ACCOUNT_MAX", "10")))
+
+    # Legacy Release 1 route gating (QA2-SEC-002): fail closed in production/unknown envs
+    ENABLE_LEGACY_R1_ROUTES: bool = (
+        os.getenv("ENABLE_LEGACY_R1_ROUTES", "").strip().lower() in ("1", "true", "yes")
+        if os.getenv("ENABLE_LEGACY_R1_ROUTES", "").strip()
+        else os.getenv("APP_ENV", os.getenv("ENVIRONMENT", "development")).strip().lower()
+        in ("demo", "development", "test", "pytest")
+    )
+
     @property
     def sarvam_configured(self) -> bool:
         return bool(self.SARVAM_API_KEY)

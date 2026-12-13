@@ -11,7 +11,7 @@ import hashlib
 from typing import Literal, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
@@ -37,6 +37,7 @@ from services.auth.patient_auth import (
     get_authenticated_patient,
     issue_patient_access_token,
 )
+from services.auth.rate_limit import enforce_auth_rate_limit, reset_account_rate_limit
 from services.tts.audio_storage import (
     AudioIntegrityError,
     AudioStorageError,
@@ -130,9 +131,11 @@ def _is_pg(session: Session) -> bool:
 @router.post("/auth/register", response_model=PatientAuthResponse, status_code=201)
 def register_patient_account(
     payload: PatientRegisterRequest,
+    request: Request,
     session: Session = Depends(get_db_session),
 ) -> PatientAuthResponse:
     """Activate a patient portal account using a clinic-issued patient_reference and single-use activation token."""
+    enforce_auth_rate_limit(request, scope="patient_register", email=payload.email)
     normalized_email = payload.email.strip().lower()
     normalized_ref = payload.patient_reference.strip()
     raw_token = payload.activation_token.strip()
@@ -249,8 +252,10 @@ def register_patient_account(
 @router.post("/auth/login", response_model=PatientAuthResponse)
 def login_patient_account(
     payload: PatientLoginRequest,
+    request: Request,
     session: Session = Depends(get_db_session),
 ) -> PatientAuthResponse:
+    enforce_auth_rate_limit(request, scope="patient_login", email=payload.email)
     normalized_email = payload.email.strip().lower()
 
     if _is_pg(session):
@@ -264,6 +269,7 @@ def login_patient_account(
         ).first()
         if row is None or row.status != "ACTIVE" or not verify_password(payload.password, row.password_hash):
             raise HTTPException(status_code=401, detail="Invalid email or password.")
+        reset_account_rate_limit(scope="patient_login", email=normalized_email)
         token = issue_patient_access_token(
             account_id=row.account_id,
             patient_id=row.patient_id,
