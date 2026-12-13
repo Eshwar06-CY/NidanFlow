@@ -182,11 +182,20 @@ class ConsultationBundleResponse(BaseModel):
 
 
 class TenantConsentRequest(BaseModel):
-    consent_type: str = Field(default="RECORDING", min_length=1, max_length=64)
+    consent_type: Literal[
+        "RECORDING",
+        "AI_PROCESSING",
+        "PATIENT_AUDIO_SUMMARY",
+        "WHATSAPP_COMMUNICATION",
+        "SMS_COMMUNICATION",
+        "EMAIL_COMMUNICATION",
+        "CAREGIVER_SHARING",
+    ] = "RECORDING"
     decision: Literal["GRANTED", "REVOKED", "DECLINED"] = "GRANTED"
     consent_version: str = Field(default="1.0.0", min_length=1, max_length=32)
     purpose: str = Field(default="ambient_clinical_recording", min_length=1, max_length=128)
     capture_method: str = Field(default="UI_MODAL", min_length=1, max_length=64)
+    recipient_contact_reference: Optional[str] = Field(default=None, max_length=255)
     ttl_seconds: Optional[int] = Field(default=None, ge=60, le=86400)
 
 
@@ -332,7 +341,7 @@ class TenantCorrectionApplyResponse(BaseModel):
 
 class TenantSynthesisRequest(BaseModel):
     clinical_record_version_id: uuid.UUID
-    consent_token: Optional[str] = Field(default=None, max_length=256)
+    consent_token: str = Field(..., min_length=1, max_length=256)
     text: str = Field(..., min_length=1, max_length=4000)
     language_code: str = Field(default="kn-IN", min_length=2, max_length=16)
     speaker: str = Field(default="anushka", min_length=1, max_length=64)
@@ -353,6 +362,8 @@ class TenantSynthesisResponse(BaseModel):
 
 class TenantCommunicationCreateRequest(BaseModel):
     clinical_record_version_id: uuid.UUID
+    consent_token: str = Field(..., min_length=1, max_length=256)
+    caregiver_consent_token: Optional[str] = Field(default=None, max_length=256)
     communication_channel: Literal["WHATSAPP", "SMS", "EMAIL", "IN_CLINIC"] = "WHATSAPP"
     language_code: str = Field(default="kn", min_length=2, max_length=16)
     recipient_type: Literal["PATIENT", "CAREGIVER"] = "PATIENT"
@@ -372,3 +383,21 @@ class TenantCommunicationOut(BaseModel):
     delivery_configured: bool = False
     created_at: datetime
     duplicate_reused: bool = False
+
+
+class TenantPatientExplanationRequest(BaseModel):
+    clinical_record_version_id: uuid.UUID
+    consent_token: str = Field(..., min_length=1, max_length=256)
+    language: Literal["kn", "hi", "en"] = "kn"
+
+
+class TenantPatientExplanationResponse(BaseModel):
+    consultation_id: uuid.UUID
+    clinical_record_version_id: uuid.UUID
+    content_hash: str
+    language: str
+    explanation_text: str
+    english_reference: str
+    provider: str
+    fallback_used: bool = False
+    safety_note: str

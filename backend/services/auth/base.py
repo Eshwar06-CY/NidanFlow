@@ -50,7 +50,9 @@ ROLE_PERMISSIONS: dict[StaffRole, frozenset[Permission]] = {
     StaffRole.CLINIC_ADMIN: frozenset({
         Permission.CLINIC_ADMINISTER,
         Permission.PATIENT_READ,
+        Permission.PATIENT_WRITE,
         Permission.CONSULTATION_READ,
+        Permission.CONSULTATION_WRITE,
         Permission.AUDIT_READ,
     }),
     StaffRole.DOCTOR: frozenset({

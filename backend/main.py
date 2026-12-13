@@ -8,6 +8,7 @@ from db.session import database_configured, dispose_database_engine, verify_runt
 from routes.auth import router as auth_router
 from routes.consultation import router as consultation_router
 from routes.health import router as health_router
+from routes.patient_portal import router as patient_portal_router
 from routes.speech import router as speech_router
 from routes.synthesis import router as synthesis_router
 from routes.tenant_clinical import router as tenant_clinical_router
@@ -38,6 +39,7 @@ app.add_middleware(
 
 app.include_router(health_router)
 app.include_router(auth_router)
+app.include_router(patient_portal_router)
 app.include_router(speech_router)
 app.include_router(consultation_router)
 app.include_router(synthesis_router)

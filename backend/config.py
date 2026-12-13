@@ -35,6 +35,12 @@ class Settings:
 
     PROVIDER_TIMEOUT_SECONDS: float = float(os.getenv("PROVIDER_TIMEOUT_SECONDS", "45.0"))
 
+    # Private server-side TTS audio storage (never served statically or via nginx)
+    PRIVATE_AUDIO_STORAGE_DIR: str = os.getenv(
+        "PRIVATE_AUDIO_STORAGE_DIR",
+        str(Path(__file__).resolve().parent / "private_audio"),
+    ).strip()
+
     # Authentication & Session Configuration (WP-03B)
     AUTH_JWT_SECRET: str = os.getenv("AUTH_JWT_SECRET", "").strip()
     AUTH_JWT_ALGORITHM: str = os.getenv("AUTH_JWT_ALGORITHM", "HS256").strip() or "HS256"

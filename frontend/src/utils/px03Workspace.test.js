@@ -151,15 +151,18 @@ test('7. DashboardPage Live Mode does not import legacy consultationService or g
   assert.doesNotMatch(dashSrc, /live-\$\{Date\.now\(\)\}/);
   assert.match(dashSrc, /services\/tenantClinicalService/);
   assert.match(dashSrc, /Demo Mode \(Isolated\)/);
-  assert.match(dashSrc, /WP-03C\.3\.3-C/);
+  assert.match(dashSrc, /getClinicalContentHash/);
+  assert.match(dashSrc, /approveConsultation/);
 });
 
-test('8. V2 capability flags honestly declare missing cutover APIs', () => {
+test('8. V2 capability flags honestly declare implemented vs missing APIs', () => {
   assert.equal(V2_CAPABILITY_STATUS.patientRegistry, true);
   assert.equal(V2_CAPABILITY_STATUS.consultationCreate, true);
-  assert.equal(V2_CAPABILITY_STATUS.consultationListAll, false);
-  assert.equal(V2_CAPABILITY_STATUS.corrections, false);
-  assert.equal(V2_CAPABILITY_STATUS.approvalWithServerHash, false);
-  assert.equal(V2_CAPABILITY_STATUS.synthesis, false);
-  assert.equal(V2_CAPABILITY_STATUS.communicationPersistence, false);
+  assert.equal(V2_CAPABILITY_STATUS.consultationListAll, true);
+  assert.equal(V2_CAPABILITY_STATUS.corrections, true);
+  assert.equal(V2_CAPABILITY_STATUS.approvalWithServerHash, true);
+  assert.equal(V2_CAPABILITY_STATUS.synthesis, true);
+  assert.equal(V2_CAPABILITY_STATUS.communicationPersistence, true);
+  assert.equal(V2_CAPABILITY_STATUS.reminderCreate, true);
+  assert.equal(V2_CAPABILITY_STATUS.reminderListClinic, false);
 });

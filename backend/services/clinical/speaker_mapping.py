@@ -10,6 +10,7 @@ from schemas.speaker import (
     SpeakerRole,
 )
 from services.exceptions import AudioValidationError
+from services.speech.diarization import detect_overlapping_segments
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,7 @@ class SpeakerMappingStore:
                 raise AudioValidationError(f"Duplicate role override for segment '{sid}'.")
             override_map[sid] = ov.assigned_role
 
+        overlap_map = detect_overlapping_segments(segments)
         derived: list[RoleAttributedSegment] = []
         seen_ids: set[str] = set()
         for idx, seg in enumerate(segments):
@@ -80,6 +82,15 @@ class SpeakerMappingStore:
             if not text:
                 continue
 
+            overlap_ids = overlap_map.get(seg_id, [])
+            base_role = (
+                role_map.get(speaker_id, SpeakerRole.UNKNOWN)
+                if speaker_id is not None
+                else SpeakerRole.UNKNOWN
+            )
+            raw_conf = seg.get("attribution_confidence")
+            conf_val = float(raw_conf) if isinstance(raw_conf, (int, float)) and 0.0 <= float(raw_conf) <= 1.0 else None
+
             if seg_id in override_map:
                 assigned_role = override_map[seg_id]
                 status = (
@@ -87,16 +98,32 @@ class SpeakerMappingStore:
                     if assigned_role == SpeakerRole.UNKNOWN
                     else AttributionStatus.CONFIRMED
                 )
+                source = "DOCTOR_OVERRIDE"
+                corr_status = "CORRECTED"
+                orig_role = base_role if base_role != assigned_role else base_role
             elif speaker_id is None:
                 assigned_role = SpeakerRole.UNKNOWN
                 status = AttributionStatus.UNAVAILABLE
+                source = "UNAVAILABLE"
+                corr_status = "AMBIGUOUS"
+                orig_role = None
             else:
-                assigned_role = role_map.get(speaker_id, SpeakerRole.UNKNOWN)
+                assigned_role = base_role
                 status = (
                     AttributionStatus.UNASSIGNED
                     if assigned_role == SpeakerRole.UNKNOWN
                     else AttributionStatus.CONFIRMED
                 )
+                source = str(seg.get("attribution_source") or "CLINICIAN_MAPPING")
+                corr_status = "AMBIGUOUS" if (overlap_ids or assigned_role == SpeakerRole.UNKNOWN) else "ORIGINAL"
+                orig_role = None
+
+            ambiguous = bool(
+                overlap_ids
+                or speaker_id is None
+                or (speaker_id.upper() == "UNKNOWN")
+                or assigned_role == SpeakerRole.UNKNOWN
+            )
 
             derived.append(
                 RoleAttributedSegment(
@@ -107,6 +134,14 @@ class SpeakerMappingStore:
                     end_time=seg.get("end_time"),
                     text=text,
                     attribution_status=status,
+                    attribution_confidence=conf_val,
+                    attribution_source=source,
+                    correction_status=corr_status,
+                    original_speaker_id=speaker_id if seg_id in override_map else None,
+                    original_role=orig_role,
+                    overlapping_speech=bool(overlap_ids),
+                    overlap_with_segment_ids=overlap_ids,
+                    ambiguous_attribution=ambiguous,
                 )
             )
 

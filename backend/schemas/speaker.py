@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 class SpeakerRole(str, Enum):
     DOCTOR = "DOCTOR"
     PATIENT = "PATIENT"
+    ATTENDANT = "ATTENDANT"
     CAREGIVER = "CAREGIVER"
     UNKNOWN = "UNKNOWN"
 
@@ -45,7 +46,7 @@ class SegmentRoleOverride(BaseModel):
 
 
 class RoleAttributedSegment(BaseModel):
-    """Derived transcript segment with clinician-confirmed speaker role."""
+    """Derived transcript segment with clinician-confirmed speaker role and attribution provenance."""
 
     segment_id: str = Field(..., min_length=1)
     speaker_id: Optional[str] = None
@@ -54,6 +55,14 @@ class RoleAttributedSegment(BaseModel):
     end_time: Optional[float] = Field(None, ge=0.0)
     text: str = Field(..., min_length=1)
     attribution_status: AttributionStatus = AttributionStatus.UNASSIGNED
+    attribution_confidence: Optional[float] = Field(None, ge=0.0, le=1.0)
+    attribution_source: str = Field(default="CLINICIAN_MAPPING")
+    correction_status: str = Field(default="ORIGINAL")
+    original_speaker_id: Optional[str] = None
+    original_role: Optional[SpeakerRole] = None
+    overlapping_speech: bool = False
+    overlap_with_segment_ids: list[str] = Field(default_factory=list)
+    ambiguous_attribution: bool = False
 
 
 class SpeakerRoleMappingRequest(BaseModel):

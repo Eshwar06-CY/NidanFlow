@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Copy,
+  KeyRound,
   Loader2,
   RefreshCw,
   Search,
@@ -10,6 +12,7 @@ import {
 import {
   createTenantConsultation,
   getTenantConsultationBundle,
+  issuePatientActivationToken,
   registerClinicPatient,
   searchClinicPatients,
 } from '../../services/tenantClinicalService';
@@ -51,6 +54,48 @@ export function PatientRegistryPanel({
   const [recoverId, setRecoverId] = useState('');
   const [isRecovering, setIsRecovering] = useState(false);
   const [recoverError, setRecoverError] = useState('');
+
+  // Ephemeral in-memory state only (never written to localStorage/sessionStorage/logs)
+  const [activationResult, setActivationResult] = useState(null);
+  const [isIssuingToken, setIsIssuingToken] = useState(false);
+  const [tokenError, setTokenError] = useState('');
+  const [tokenCopied, setTokenCopied] = useState(false);
+
+  useEffect(() => {
+    setActivationResult(null);
+    setTokenError('');
+    setTokenCopied(false);
+  }, [selectedPatient?.patient_id, clinicId]);
+
+  const handleIssueActivationToken = async () => {
+    if (!selectedPatient || !clinicId || isIssuingToken || disabled) return;
+    setIsIssuingToken(true);
+    setTokenError('');
+    setTokenCopied(false);
+    try {
+      const issued = await issuePatientActivationToken({
+        clinicId,
+        patientId: selectedPatient.patient_id,
+        ttlHours: 72,
+      });
+      setActivationResult(issued);
+    } catch (err) {
+      setActivationResult(null);
+      setTokenError(err.message || 'Unable to issue activation token.');
+    } finally {
+      setIsIssuingToken(false);
+    }
+  };
+
+  const handleCopyActivationToken = async () => {
+    if (!activationResult?.activation_token) return;
+    try {
+      await navigator.clipboard.writeText(activationResult.activation_token);
+      setTokenCopied(true);
+    } catch {
+      setTokenError('Unable to copy automatically. Select and copy the token manually.');
+    }
+  };
 
   const runSearch = async (searchTerm = query) => {
     if (!clinicId || disabled) return;
@@ -393,11 +438,57 @@ export function PatientRegistryPanel({
             Create server-issued visit
           </h3>
           {selectedPatient ? (
-            <div className="mt-4 border border-[#0F766E]/30 bg-[#E6EFEA]/60 p-3.5 text-xs text-[#0F1E2E]">
-              <p className="font-semibold">{selectedPatient.full_name}</p>
-              <p className="mt-0.5 text-[#4A5A6A]">
-                {selectedPatient.clinic_patient_number} · Ref: {selectedPatient.patient_reference}
-              </p>
+            <div className="mt-4 space-y-3">
+              <div className="border border-[#0F766E]/30 bg-[#E6EFEA]/60 p-3.5 text-xs text-[#0F1E2E]">
+                <p className="font-semibold">{selectedPatient.full_name}</p>
+                <p className="mt-0.5 text-[#4A5A6A]">
+                  {selectedPatient.clinic_patient_number} · Ref: {selectedPatient.patient_reference}
+                </p>
+              </div>
+              <div className="border border-[#E4DDD0] bg-[#FAF7F2] p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[#0F1E2E]">Patient Portal Activation</span>
+                  <button
+                    type="button"
+                    disabled={isIssuingToken || disabled}
+                    onClick={handleIssueActivationToken}
+                    className="inline-flex cursor-pointer items-center gap-1.5 border border-[#0F766E] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#0F766E] hover:bg-[#0F766E] hover:text-white disabled:opacity-50"
+                  >
+                    {isIssuingToken ? (
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <KeyRound className="h-3 w-3" aria-hidden="true" />
+                    )}
+                    <span>{activationResult ? 'Reissue Token' : 'Issue Activation Token'}</span>
+                  </button>
+                </div>
+                {tokenError && (
+                  <p role="alert" className="mt-2 text-[11px] text-red-700">
+                    {tokenError}
+                  </p>
+                )}
+                {activationResult && (
+                  <div className="mt-2.5 space-y-2 border border-[#0F766E]/30 bg-white p-2.5">
+                    <p className="text-[11px] text-[#4A5A6A]">
+                      Shown once only — share securely with the patient. Expires:{' '}
+                      {new Date(activationResult.expires_at).toLocaleString('en-IN')}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 overflow-x-auto bg-[#FAF7F2] px-2 py-1.5 font-mono text-[11px] text-[#0F1E2E] select-all">
+                        {activationResult.activation_token}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={handleCopyActivationToken}
+                        className="inline-flex shrink-0 cursor-pointer items-center gap-1 border border-[#E4DDD0] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#0F1E2E] hover:border-[#0F766E]"
+                      >
+                        <Copy className="h-3 w-3" aria-hidden="true" />
+                        <span>{tokenCopied ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           ) : (
             <p className="mt-3 text-xs leading-relaxed text-[#4A5A6A]">

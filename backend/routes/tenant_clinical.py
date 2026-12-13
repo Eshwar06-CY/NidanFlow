@@ -8,9 +8,10 @@ routes remain intact until Release 2 cutover.
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import secrets
 from typing import Optional
 import uuid
 
@@ -20,8 +21,17 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from config import settings
-from db.models import ClinicalRecordVersion, PrescriptionItem
-from db.repositories import TenantScopedRepository
+from db.models import (
+    ClinicalRecordVersion,
+    PatientActivationToken,
+    PatientReminder,
+    PrescriptionItem,
+)
+from db.repositories import (
+    COMMUNICATION_CHANNEL_CONSENT_TYPES,
+    CONSENT_TYPE_PURPOSES,
+    TenantScopedRepository,
+)
 from db.session import get_db_session, get_session_factory
 from schemas.consultation import ClinicalNoteOut
 from schemas.prescription import ValidationStatus, VitalsDetected
@@ -54,6 +64,8 @@ from schemas.tenant_clinical import (
     TenantCorrectionTranscribeResponse,
     TenantExtractRequest,
     TenantExtractResponse,
+    TenantPatientExplanationRequest,
+    TenantPatientExplanationResponse,
     TenantSpeakerMappingRequest,
     TenantSpeakerMappingResponse,
     TenantSynthesisRequest,
@@ -64,9 +76,10 @@ from schemas.tenant_clinical import (
     TranscriptionJobSummaryOut,
 )
 from services.auth.base import AuthenticatedIdentity, AuthenticationError, Permission, TenantContext
-from services.auth.context import resolve_tenant_context
+from services.auth.context import require_doctor_approver, resolve_tenant_context
 from services.auth.dependencies import get_authenticated_identity, get_tenant_context
 from services.clinical.gemini_extractor import GeminiClinicalExtractor
+from services.clinical.patient_explanation import PatientExplanationService
 from services.clinical.speaker_mapping import SpeakerMappingStore
 from services.clinical.validator import ClinicalValidationEngine
 from services.clinical.voice_correction import (
@@ -78,6 +91,12 @@ from services.orchestration.consultation_pipeline import build_consultation_proc
 from services.speech.sarvam_batch_stt import SarvamBatchSTTProvider
 from services.speech.sarvam_stt import SarvamSTTProvider
 from services.speech.audio_inspector import read_bounded_upload
+from services.tts.audio_storage import (
+    AudioStorageError,
+    build_storage_object_key,
+    delete_audio_best_effort,
+    save_audio_atomic,
+)
 from services.tts.sarvam_tts import SarvamTTSProvider
 
 router = APIRouter(prefix="/api/v2/clinics/current", tags=["tenant-clinical"])
@@ -561,6 +580,7 @@ def record_tenant_consent(
         consent_version=payload.consent_version,
         purpose=payload.purpose,
         capture_method=payload.capture_method,
+        recipient_contact_reference=payload.recipient_contact_reference,
         ttl_seconds=payload.ttl_seconds,
     )
     session.commit()
@@ -924,7 +944,7 @@ def save_tenant_speaker_mapping(
     ctx: TenantContext = Depends(get_tenant_context),
     session: Session = Depends(get_db_session),
 ) -> TenantSpeakerMappingResponse:
-    ctx.require_permission(Permission.CONSULTATION_WRITE)
+    ctx.require_permission(Permission.CLINICAL_NOTE_WRITE)
     if not payload.clinician_confirmed:
         raise HTTPException(
             status_code=400,
@@ -1291,6 +1311,7 @@ async def transcribe_tenant_correction_command(
     with get_session_factory()() as db:
         ctx = _resolve_tx_context(db, identity, x_clinic_id, x_request_id)
         ctx.require_permission(Permission.CLINICAL_CORRECTION_CONFIRM)
+        require_doctor_approver(ctx)
         TenantScopedRepository.get_consultation(db, ctx, consultation_id)
         db.commit()
 
@@ -1327,6 +1348,7 @@ async def interpret_tenant_correction_command(
     with get_session_factory()() as db:
         ctx = _resolve_tx_context(db, identity, x_clinic_id, x_request_id)
         ctx.require_permission(Permission.CLINICAL_CORRECTION_CONFIRM)
+        require_doctor_approver(ctx)
         ver = TenantScopedRepository.get_clinical_record_version(
             db, ctx, payload.clinical_record_version_id
         )
@@ -1368,6 +1390,7 @@ async def interpret_tenant_correction_command(
     with get_session_factory()() as db:
         ctx = _resolve_tx_context(db, identity, x_clinic_id, x_request_id)
         ctx.require_permission(Permission.CLINICAL_CORRECTION_CONFIRM)
+        require_doctor_approver(ctx)
         latest_ver_id = db.execute(
             select(ClinicalRecordVersion.id)
             .where(
@@ -1419,6 +1442,7 @@ def apply_tenant_correction_command(
     session: Session = Depends(get_db_session),
 ) -> TenantCorrectionApplyResponse:
     ctx.require_permission(Permission.CLINICAL_CORRECTION_CONFIRM)
+    require_doctor_approver(ctx)
     if not payload.clinician_confirmed:
         raise HTTPException(
             status_code=400,
@@ -1541,11 +1565,17 @@ async def synthesize_tenant_patient_audio(
 ) -> TenantSynthesisResponse:
     with get_session_factory()() as db:
         ctx = _resolve_tx_context(db, identity, x_clinic_id, x_request_id)
-        ctx.require_permission(Permission.CONSULTATION_WRITE)
-        if payload.consent_token:
-            TenantScopedRepository.verify_recording_consent(
-                db, ctx, consultation_id, payload.consent_token
-            )
+        ctx.require_permission(Permission.CLINICAL_NOTE_WRITE)
+        consultation = TenantScopedRepository.get_consultation(db, ctx, consultation_id)
+        TenantScopedRepository.verify_consent_token(
+            db,
+            ctx,
+            consultation_id,
+            payload.consent_token,
+            consent_type="PATIENT_AUDIO_SUMMARY",
+            purpose=CONSENT_TYPE_PURPOSES["PATIENT_AUDIO_SUMMARY"],
+            patient_id=consultation.patient_id,
+        )
         TenantScopedRepository.verify_active_approval_for_synthesis(
             db, ctx, consultation_id, payload.clinical_record_version_id, requested_text=payload.text
         )
@@ -1580,11 +1610,17 @@ async def synthesize_tenant_patient_audio(
 
     with get_session_factory()() as db:
         ctx = _resolve_tx_context(db, identity, x_clinic_id, x_request_id)
-        ctx.require_permission(Permission.CONSULTATION_WRITE)
-        if payload.consent_token:
-            TenantScopedRepository.verify_recording_consent(
-                db, ctx, consultation_id, payload.consent_token
-            )
+        ctx.require_permission(Permission.CLINICAL_NOTE_WRITE)
+        consultation = TenantScopedRepository.get_consultation(db, ctx, consultation_id)
+        TenantScopedRepository.verify_consent_token(
+            db,
+            ctx,
+            consultation_id,
+            payload.consent_token,
+            consent_type="PATIENT_AUDIO_SUMMARY",
+            purpose=CONSENT_TYPE_PURPOSES["PATIENT_AUDIO_SUMMARY"],
+            patient_id=consultation.patient_id,
+        )
         TenantScopedRepository.verify_active_approval_for_synthesis(
             db, ctx, consultation_id, payload.clinical_record_version_id, requested_text=payload.text
         )
@@ -1594,21 +1630,45 @@ async def synthesize_tenant_patient_audio(
             if tts_result.audio_base64
             else b""
         )
-        checksum = hashlib.sha256(audio_bytes).hexdigest() if audio_bytes else None
+        if not audio_bytes:
+            raise HTTPException(status_code=502, detail="TTS provider returned empty audio.")
+        content_type = tts_result.content_type or "audio/wav"
+        checksum = hashlib.sha256(audio_bytes).hexdigest()
         artifact = TenantScopedRepository.record_consultation_artifact(
             db,
             ctx,
             consultation_id=consultation_id,
             artifact_type="PATIENT_SUMMARY_AUDIO",
-            storage_object_key=f"tts/{ctx.clinic_id}/{consultation_id}/{uuid.uuid4()}.wav",
-            content_type=tts_result.content_type or "audio/wav",
-            file_size_bytes=len(audio_bytes) if audio_bytes else None,
+            storage_object_key=f"tts/{consultation_id}/{uuid.uuid4()}.wav",
+            content_type=content_type,
+            file_size_bytes=len(audio_bytes),
             checksum=checksum,
             clinical_record_version_id=payload.clinical_record_version_id,
             language_code=payload.language_code,
         )
+        canonical_key = build_storage_object_key(consultation_id, artifact.id)
+        artifact.storage_object_key = canonical_key
         artifact_id = artifact.id
-        db.commit()
+
+        try:
+            save_audio_atomic(
+                canonical_key,
+                audio_bytes,
+                expected_checksum=checksum,
+                content_type=content_type,
+            )
+        except AudioStorageError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to persist synthesized audio artifact.",
+            ) from exc
+
+        try:
+            db.commit()
+        except Exception:
+            delete_audio_best_effort(canonical_key)
+            raise
 
     return TenantSynthesisResponse(
         consultation_id=consultation_id,
@@ -1634,6 +1694,34 @@ def record_tenant_communication(
     ctx: TenantContext = Depends(get_tenant_context),
     session: Session = Depends(get_db_session),
 ) -> TenantCommunicationOut:
+    ctx.require_permission(Permission.CLINICAL_NOTE_WRITE)
+    consultation = TenantScopedRepository.lock_consultation(session, ctx, consultation_id)
+    required_consent_type = COMMUNICATION_CHANNEL_CONSENT_TYPES[payload.communication_channel]
+    channel_consent = TenantScopedRepository.verify_consent_token(
+        session,
+        ctx,
+        consultation_id,
+        payload.consent_token,
+        consent_type=required_consent_type,
+        purpose=CONSENT_TYPE_PURPOSES[required_consent_type],
+        patient_id=consultation.patient_id,
+    )
+    if payload.recipient_type == "CAREGIVER":
+        if not payload.caregiver_consent_token:
+            raise HTTPException(
+                status_code=403,
+                detail="Caregiver sharing requires explicit CAREGIVER_SHARING consent token.",
+            )
+        TenantScopedRepository.verify_consent_token(
+            session,
+            ctx,
+            consultation_id,
+            payload.caregiver_consent_token,
+            consent_type="CAREGIVER_SHARING",
+            purpose=CONSENT_TYPE_PURPOSES["CAREGIVER_SHARING"],
+            patient_id=consultation.patient_id,
+            recipient_contact_reference=payload.recipient_contact_reference,
+        )
     rec, duplicate_reused = TenantScopedRepository.record_communication_handoff_idempotent(
         session,
         ctx,
@@ -1643,6 +1731,7 @@ def record_tenant_communication(
         language_code=payload.language_code,
         recipient_type=payload.recipient_type,
         recipient_contact_reference=payload.recipient_contact_reference,
+        consent_event_id=channel_consent.id,
         status="HANDOFF_INITIATED",
         provider_reference=None,
     )
@@ -1692,3 +1781,372 @@ def list_tenant_communications(
         )
         for rec in rows
     ]
+
+
+@router.post(
+    "/consultations/{consultation_id}/patient-explanation",
+    response_model=TenantPatientExplanationResponse,
+)
+async def generate_tenant_patient_explanation(
+    consultation_id: uuid.UUID,
+    payload: TenantPatientExplanationRequest,
+    identity: AuthenticatedIdentity = Depends(get_authenticated_identity),
+    x_clinic_id: Optional[str] = Header(default=None, alias="X-Clinic-Id"),
+    x_request_id: Optional[str] = Header(default="", alias="X-Request-Id"),
+) -> TenantPatientExplanationResponse:
+    """Generate a multilingual patient-friendly explanation strictly from an approved record."""
+    with get_session_factory()() as db:
+        ctx = _resolve_tx_context(db, identity, x_clinic_id, x_request_id)
+        ctx.require_permission(Permission.CLINICAL_NOTE_WRITE)
+        consultation = TenantScopedRepository.get_consultation(db, ctx, consultation_id)
+        TenantScopedRepository.verify_consent_token(
+            db,
+            ctx,
+            consultation_id,
+            payload.consent_token,
+            consent_type="PATIENT_AUDIO_SUMMARY",
+            purpose=CONSENT_TYPE_PURPOSES["PATIENT_AUDIO_SUMMARY"],
+            patient_id=consultation.patient_id,
+        )
+        approval, ver = TenantScopedRepository.verify_active_approval_for_synthesis(
+            db, ctx, consultation_id, payload.clinical_record_version_id
+        )
+        initial_hash = approval.content_hash
+        rx_rows = db.execute(
+            select(PrescriptionItem).where(
+                PrescriptionItem.clinic_id == ctx.clinic_id,
+                PrescriptionItem.clinical_record_version_id == ver.id,
+            )
+        ).scalars().all()
+        snapshot = {
+            "chief_complaint": ver.chief_complaint,
+            "symptom_duration": ver.symptom_duration,
+            "clinical_assessment": ver.clinical_assessment,
+            "prescription_intent": ver.prescription_intent,
+            "prescriptions": [
+                {
+                    "medicine_name": r.medicine_name,
+                    "dosage": r.dosage,
+                    "frequency": r.frequency,
+                    "duration": r.duration,
+                    "instructions": r.instructions,
+                    "uncertain": r.uncertain,
+                }
+                for r in rx_rows
+            ],
+            "follow_up": ver.follow_up,
+            "lifestyle_advice": ver.lifestyle_advice,
+            "precautions": ver.precautions,
+            "patient_summary": ver.patient_summary_json or {},
+        }
+        db.commit()
+
+    try:
+        result = await PatientExplanationService().generate(
+            approved_snapshot=snapshot,
+            language=payload.language,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # TX2: Revalidate consent, active approval, and unchanged canonical hash before returning
+    with get_session_factory()() as db:
+        ctx = _resolve_tx_context(db, identity, x_clinic_id, x_request_id)
+        ctx.require_permission(Permission.CLINICAL_NOTE_WRITE)
+        consultation = TenantScopedRepository.get_consultation(db, ctx, consultation_id)
+        TenantScopedRepository.verify_consent_token(
+            db,
+            ctx,
+            consultation_id,
+            payload.consent_token,
+            consent_type="PATIENT_AUDIO_SUMMARY",
+            purpose=CONSENT_TYPE_PURPOSES["PATIENT_AUDIO_SUMMARY"],
+            patient_id=consultation.patient_id,
+        )
+        approval2, _ = TenantScopedRepository.verify_active_approval_for_synthesis(
+            db, ctx, consultation_id, payload.clinical_record_version_id
+        )
+        if approval2.content_hash != initial_hash:
+            raise HTTPException(
+                status_code=409,
+                detail="Clinical record changed during explanation generation. Please retry.",
+            )
+        db.commit()
+
+    return TenantPatientExplanationResponse(
+        consultation_id=consultation_id,
+        clinical_record_version_id=payload.clinical_record_version_id,
+        content_hash=initial_hash,
+        language=result.language,
+        explanation_text=result.explanation_text,
+        english_reference=result.english_reference,
+        provider=result.provider,
+        fallback_used=result.fallback_used,
+        safety_note=result.safety_note,
+    )
+
+
+class TenantReminderCreateRequest(BaseModel):
+    clinical_record_version_id: uuid.UUID
+    reminder_type: str = Field(..., pattern="^(MEDICATION|FOLLOW_UP|CARE_INSTRUCTION)$")
+    channel: str = Field(default="PWA_PUSH", pattern="^(WHATSAPP|SMS|PWA_PUSH)$")
+    title: str = Field(..., min_length=1, max_length=240)
+    schedule_text: str = Field(..., min_length=1, max_length=240)
+    scheduled_for: Optional[datetime] = None
+    timezone: str = Field(default="Asia/Kolkata", min_length=2, max_length=64)
+    idempotency_key: str = Field(..., min_length=1, max_length=128)
+    consent_token: Optional[str] = Field(default=None, max_length=256)
+    prescription_item_id: Optional[uuid.UUID] = None
+
+
+class TenantReminderOut(BaseModel):
+    id: uuid.UUID
+    clinic_id: uuid.UUID
+    patient_id: uuid.UUID
+    consultation_id: uuid.UUID
+    clinical_record_version_id: uuid.UUID
+    reminder_type: str
+    channel: str
+    title: str
+    schedule_text: str
+    scheduled_for: Optional[datetime] = None
+    timezone: str
+    status: str
+    provider_configured: bool = False
+    duplicate_reused: bool = False
+
+
+@router.post(
+    "/consultations/{consultation_id}/reminders",
+    response_model=TenantReminderOut,
+)
+def create_tenant_patient_reminder(
+    consultation_id: uuid.UUID,
+    payload: TenantReminderCreateRequest,
+    ctx: TenantContext = Depends(get_tenant_context),
+    session: Session = Depends(get_db_session),
+) -> TenantReminderOut:
+    """Create an idempotent, approval-gated reminder strictly from approved records."""
+    ctx.require_permission(Permission.CLINICAL_NOTE_WRITE)
+    consultation = TenantScopedRepository.lock_consultation(session, ctx, consultation_id)
+    TenantScopedRepository.verify_active_approval_for_synthesis(
+        session, ctx, consultation_id, payload.clinical_record_version_id
+    )
+
+    if payload.channel in ("WHATSAPP", "SMS"):
+        required_type = COMMUNICATION_CHANNEL_CONSENT_TYPES[payload.channel]
+        TenantScopedRepository.verify_consent_token(
+            session,
+            ctx,
+            consultation_id,
+            payload.consent_token,
+            consent_type=required_type,
+            purpose=CONSENT_TYPE_PURPOSES[required_type],
+            patient_id=consultation.patient_id,
+        )
+
+    if payload.reminder_type == "MEDICATION" and payload.prescription_item_id is not None:
+        rx = session.execute(
+            select(PrescriptionItem).where(
+                PrescriptionItem.clinic_id == ctx.clinic_id,
+                PrescriptionItem.clinical_record_version_id == payload.clinical_record_version_id,
+                PrescriptionItem.id == payload.prescription_item_id,
+            )
+        ).scalar_one_or_none()
+        if rx is None:
+            raise HTTPException(status_code=404, detail="Prescription item not found on approved version.")
+        if rx.uncertain:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot create a medication reminder from an uncertain/ambiguous prescription.",
+            )
+
+    existing = session.execute(
+        select(PatientReminder).where(
+            PatientReminder.patient_id == consultation.patient_id,
+            PatientReminder.idempotency_key == payload.idempotency_key.strip(),
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        if existing.clinic_id != ctx.clinic_id:
+            raise HTTPException(status_code=409, detail="Reminder idempotency key conflict.")
+        return TenantReminderOut(
+            id=existing.id,
+            clinic_id=existing.clinic_id,
+            patient_id=existing.patient_id,
+            consultation_id=existing.consultation_id,
+            clinical_record_version_id=existing.clinical_record_version_id,
+            reminder_type=existing.reminder_type,
+            channel=existing.channel,
+            title=existing.title,
+            schedule_text=existing.schedule_text,
+            scheduled_for=existing.scheduled_for,
+            timezone=existing.timezone,
+            status=existing.status,
+            provider_configured=existing.provider_configured,
+            duplicate_reused=True,
+        )
+
+    initial_status = "SCHEDULED" if payload.channel == "PWA_PUSH" else "PENDING_PROVIDER"
+    rem = PatientReminder(
+        clinic_id=ctx.clinic_id,
+        patient_id=consultation.patient_id,
+        consultation_id=consultation.id,
+        clinical_record_version_id=payload.clinical_record_version_id,
+        reminder_type=payload.reminder_type,
+        channel=payload.channel,
+        title=payload.title.strip(),
+        schedule_text=payload.schedule_text.strip(),
+        scheduled_for=payload.scheduled_for,
+        timezone=payload.timezone.strip(),
+        status=initial_status,
+        provider_configured=False,
+        idempotency_key=payload.idempotency_key.strip(),
+    )
+    session.add(rem)
+    session.flush()
+    TenantScopedRepository.record_audit_event(
+        session,
+        ctx,
+        "PATIENT_REMINDER_CREATED",
+        "patient_reminder",
+        str(rem.id),
+        metadata={
+            "consultation_id": str(consultation_id),
+            "reminder_type": rem.reminder_type,
+            "channel": rem.channel,
+            "status": rem.status,
+        },
+    )
+    session.commit()
+    return TenantReminderOut(
+        id=rem.id,
+        clinic_id=rem.clinic_id,
+        patient_id=rem.patient_id,
+        consultation_id=rem.consultation_id,
+        clinical_record_version_id=rem.clinical_record_version_id,
+        reminder_type=rem.reminder_type,
+        channel=rem.channel,
+        title=rem.title,
+        schedule_text=rem.schedule_text,
+        scheduled_for=rem.scheduled_for,
+        timezone=rem.timezone,
+        status=rem.status,
+        provider_configured=rem.provider_configured,
+        duplicate_reused=False,
+    )
+
+
+@router.post(
+    "/reminders/{reminder_id}/cancel",
+    response_model=TenantReminderOut,
+)
+def cancel_tenant_patient_reminder(
+    reminder_id: uuid.UUID,
+    ctx: TenantContext = Depends(get_tenant_context),
+    session: Session = Depends(get_db_session),
+) -> TenantReminderOut:
+    ctx.require_permission(Permission.CLINICAL_NOTE_WRITE)
+    rem = session.execute(
+        select(PatientReminder).where(
+            PatientReminder.clinic_id == ctx.clinic_id,
+            PatientReminder.id == reminder_id,
+        )
+    ).scalar_one_or_none()
+    if rem is None:
+        raise HTTPException(status_code=404, detail="Reminder not found in this clinic.")
+    rem.status = "CANCELLED"
+    TenantScopedRepository.record_audit_event(
+        session,
+        ctx,
+        "PATIENT_REMINDER_CANCELLED",
+        "patient_reminder",
+        str(rem.id),
+        metadata={"consultation_id": str(rem.consultation_id)},
+    )
+    session.commit()
+    return TenantReminderOut(
+        id=rem.id,
+        clinic_id=rem.clinic_id,
+        patient_id=rem.patient_id,
+        consultation_id=rem.consultation_id,
+        clinical_record_version_id=rem.clinical_record_version_id,
+        reminder_type=rem.reminder_type,
+        channel=rem.channel,
+        title=rem.title,
+        schedule_text=rem.schedule_text,
+        scheduled_for=rem.scheduled_for,
+        timezone=rem.timezone,
+        status=rem.status,
+        provider_configured=rem.provider_configured,
+        duplicate_reused=False,
+    )
+
+
+class PatientActivationTokenRequest(BaseModel):
+    ttl_hours: int = Field(default=72, ge=1, le=168)
+
+
+class PatientActivationTokenResponse(BaseModel):
+    patient_id: uuid.UUID
+    patient_reference: str
+    activation_token: str
+    expires_at: datetime
+
+
+@router.post(
+    "/patients/{patient_id}/activation-token",
+    response_model=PatientActivationTokenResponse,
+    status_code=201,
+)
+def issue_patient_activation_token(
+    patient_id: uuid.UUID,
+    payload: PatientActivationTokenRequest = PatientActivationTokenRequest(),
+    ctx: TenantContext = Depends(get_tenant_context),
+    session: Session = Depends(get_db_session),
+) -> PatientActivationTokenResponse:
+    """Issue a single-use, expiring activation token for a patient linked to this clinic (AUD-001)."""
+    ctx.require_permission(Permission.PATIENT_WRITE)
+    _link, patient = TenantScopedRepository.get_clinic_patient(session, ctx, patient_id)
+
+    now = datetime.now(timezone.utc)
+    # Revoke any previously unused tokens for this clinic+patient.
+    prior_tokens = session.execute(
+        select(PatientActivationToken).where(
+            PatientActivationToken.clinic_id == ctx.clinic_id,
+            PatientActivationToken.patient_id == patient.id,
+            PatientActivationToken.consumed_at.is_(None),
+            PatientActivationToken.revoked_at.is_(None),
+        )
+    ).scalars().all()
+    for pt in prior_tokens:
+        pt.revoked_at = now
+
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    expires_at = now + timedelta(hours=payload.ttl_hours)
+
+    record = PatientActivationToken(
+        clinic_id=ctx.clinic_id,
+        patient_id=patient.id,
+        token_hash=token_hash,
+        created_by_user_id=ctx.user_id,
+        expires_at=expires_at,
+    )
+    session.add(record)
+    session.flush()
+    TenantScopedRepository.record_audit_event(
+        session,
+        ctx,
+        "PATIENT_ACTIVATION_TOKEN_ISSUED",
+        "patient",
+        str(patient.id),
+        metadata={"token_id": str(record.id), "expires_at": expires_at.isoformat()},
+    )
+    session.commit()
+    return PatientActivationTokenResponse(
+        patient_id=patient.id,
+        patient_reference=patient.patient_reference,
+        activation_token=raw_token,
+        expires_at=expires_at,
+    )

@@ -26,3 +26,10 @@ build/
 *.temp
 .DS_Store
 Thumbs.db
+
+# Database dumps and backups (never commit)
+backups/
+*.dump
+*.bak
+*.backup
+*.sql.gz

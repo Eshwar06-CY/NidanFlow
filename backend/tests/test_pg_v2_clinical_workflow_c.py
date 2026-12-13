@@ -676,12 +676,25 @@ def test_v2_synthesis_approval_gate_pool_release_and_fallback(v2_client, seeded_
     h_doc1 = _auth_headers(seeded_clinics, "d1", "c1_id")
     h_doc2 = _auth_headers(seeded_clinics, "d2", "c2_id")
 
-    _, cons_id, ext_json, consent_token = _bootstrap_extracted_consultation(client, h_doc1, monkeypatch)
+    _, cons_id, ext_json, recording_consent_token = _bootstrap_extracted_consultation(client, h_doc1, monkeypatch)
     v1_id = ext_json["clinical_record_version_id"]
     v1_hash = ext_json["content_hash"]
     summary_obj = (ext_json.get("clinical_record_version") or {}).get("patient_summary") or {}
     approved_text = (summary_obj.get("english_text") or summary_obj.get("localized_text") or "").strip()
     assert approved_text
+
+    # Grant explicit PATIENT_AUDIO_SUMMARY consent (distinct from RECORDING consent)
+    audio_consent_resp = client.post(
+        f"/api/v2/clinics/current/consultations/{cons_id}/consent",
+        headers=h_doc1,
+        json={
+            "consent_type": "PATIENT_AUDIO_SUMMARY",
+            "decision": "GRANTED",
+            "purpose": "patient_audio_summary_generation",
+        },
+    )
+    assert audio_consent_resp.status_code == 200, audio_consent_resp.text
+    audio_consent_token = audio_consent_resp.json()["consent_token"]
 
     # 1. Unapproved record is blocked (403)
     unapproved = client.post(
@@ -689,7 +702,7 @@ def test_v2_synthesis_approval_gate_pool_release_and_fallback(v2_client, seeded_
         headers=h_doc1,
         json={
             "clinical_record_version_id": v1_id,
-            "consent_token": consent_token,
+            "consent_token": audio_consent_token,
             "text": approved_text,
             "language_code": "en-IN",
         },
@@ -706,6 +719,21 @@ def test_v2_synthesis_approval_gate_pool_release_and_fallback(v2_client, seeded_
         in (200, 201)
     )
 
+    # 1b. RECORDING consent does NOT authorize synthesis (403)
+    assert (
+        client.post(
+            f"/api/v2/clinics/current/consultations/{cons_id}/synthesize",
+            headers=h_doc1,
+            json={
+                "clinical_record_version_id": v1_id,
+                "consent_token": recording_consent_token,
+                "text": approved_text,
+                "language_code": "en-IN",
+            },
+        ).status_code
+        == 403
+    )
+
     # 2. Cross-clinic blocked (404)
     assert (
         client.post(
@@ -713,6 +741,7 @@ def test_v2_synthesis_approval_gate_pool_release_and_fallback(v2_client, seeded_
             headers=h_doc2,
             json={
                 "clinical_record_version_id": v1_id,
+                "consent_token": audio_consent_token,
                 "text": approved_text,
                 "language_code": "en-IN",
             },
@@ -726,6 +755,7 @@ def test_v2_synthesis_approval_gate_pool_release_and_fallback(v2_client, seeded_
         headers=h_doc1,
         json={
             "clinical_record_version_id": v1_id,
+            "consent_token": audio_consent_token,
             "text": "Unapproved arbitrary instruction.",
             "language_code": "en-IN",
         },
@@ -754,7 +784,7 @@ def test_v2_synthesis_approval_gate_pool_release_and_fallback(v2_client, seeded_
         headers=h_doc1,
         json={
             "clinical_record_version_id": v1_id,
-            "consent_token": consent_token,
+            "consent_token": audio_consent_token,
             "text": approved_text,
             "language_code": "en-IN",
         },
@@ -775,6 +805,7 @@ def test_v2_synthesis_approval_gate_pool_release_and_fallback(v2_client, seeded_
         headers=h_doc1,
         json={
             "clinical_record_version_id": v1_id,
+            "consent_token": audio_consent_token,
             "text": approved_text,
             "language_code": "en-IN",
         },
@@ -822,6 +853,7 @@ def test_v2_synthesis_approval_gate_pool_release_and_fallback(v2_client, seeded_
         headers=h_doc1,
         json={
             "clinical_record_version_id": v1_id,
+            "consent_token": audio_consent_token,
             "text": approved_text,
             "language_code": "en-IN",
         },
@@ -847,12 +879,26 @@ def test_v2_communication_approval_gate_idempotency_and_isolation(v2_client, see
     v1_id = ext_json["clinical_record_version_id"]
     v1_hash = ext_json["content_hash"]
 
+    # Grant explicit WHATSAPP_COMMUNICATION consent
+    wa_consent_resp = client.post(
+        f"/api/v2/clinics/current/consultations/{cons_id}/consent",
+        headers=h_doc1,
+        json={
+            "consent_type": "WHATSAPP_COMMUNICATION",
+            "decision": "GRANTED",
+            "purpose": "patient_whatsapp_communication",
+        },
+    )
+    assert wa_consent_resp.status_code == 200, wa_consent_resp.text
+    wa_token = wa_consent_resp.json()["consent_token"]
+
     # 1. Unapproved communication blocked (403)
     unapproved = client.post(
         f"/api/v2/clinics/current/consultations/{cons_id}/communications",
         headers=h_doc1,
         json={
             "clinical_record_version_id": v1_id,
+            "consent_token": wa_token,
             "communication_channel": "WHATSAPP",
             "language_code": "kn",
             "recipient_type": "PATIENT",
@@ -876,6 +922,7 @@ def test_v2_communication_approval_gate_idempotency_and_isolation(v2_client, see
         headers=h_doc1,
         json={
             "clinical_record_version_id": v1_id,
+            "consent_token": wa_token,
             "communication_channel": "WHATSAPP",
             "language_code": "kn",
             "recipient_type": "PATIENT",
@@ -893,6 +940,7 @@ def test_v2_communication_approval_gate_idempotency_and_isolation(v2_client, see
         headers=h_doc1,
         json={
             "clinical_record_version_id": v1_id,
+            "consent_token": wa_token,
             "communication_channel": "WHATSAPP",
             "language_code": "kn",
             "recipient_type": "PATIENT",
@@ -904,14 +952,79 @@ def test_v2_communication_approval_gate_idempotency_and_isolation(v2_client, see
     assert c2_data["duplicate_reused"] is True
     assert c2_data["status"] == "HANDOFF_INITIATED"
 
-    # 4. List communications returns exactly one row for Clinic 1, 404 for Clinic 2
+    # A distinct caregiver contact must never reuse the patient's handoff and requires CAREGIVER_SHARING consent.
+    cg1_tok = client.post(
+        f"/api/v2/clinics/current/consultations/{cons_id}/consent",
+        headers=h_doc1,
+        json={
+            "consent_type": "CAREGIVER_SHARING",
+            "decision": "GRANTED",
+            "purpose": "caregiver_summary_sharing",
+            "recipient_contact_reference": "caregiver-contact-ref-1",
+        },
+    ).json()["consent_token"]
+
+    caregiver = client.post(
+        f"/api/v2/clinics/current/consultations/{cons_id}/communications",
+        headers=h_doc1,
+        json={
+            "clinical_record_version_id": v1_id,
+            "consent_token": wa_token,
+            "caregiver_consent_token": cg1_tok,
+            "communication_channel": "WHATSAPP",
+            "language_code": "kn",
+            "recipient_type": "CAREGIVER",
+            "recipient_contact_reference": "caregiver-contact-ref-1",
+        },
+    )
+    assert caregiver.status_code in (200, 201), caregiver.text
+    caregiver_data = caregiver.json()
+    assert caregiver_data["id"] != c1_data["id"]
+    assert caregiver_data["duplicate_reused"] is False
+
+    caregiver_repeat = client.post(
+        f"/api/v2/clinics/current/consultations/{cons_id}/communications",
+        headers=h_doc1,
+        json={
+            "clinical_record_version_id": v1_id,
+            "consent_token": wa_token,
+            "caregiver_consent_token": cg1_tok,
+            "communication_channel": "WHATSAPP",
+            "language_code": "kn",
+            "recipient_type": "CAREGIVER",
+            "recipient_contact_reference": "caregiver-contact-ref-1",
+        },
+    )
+    assert caregiver_repeat.status_code in (200, 201), caregiver_repeat.text
+    assert caregiver_repeat.json()["id"] == caregiver_data["id"]
+    assert caregiver_repeat.json()["duplicate_reused"] is True
+
+    # Caregiver 1 token cannot authorize Caregiver 2 (403)
+    assert (
+        client.post(
+            f"/api/v2/clinics/current/consultations/{cons_id}/communications",
+            headers=h_doc1,
+            json={
+                "clinical_record_version_id": v1_id,
+                "consent_token": wa_token,
+                "caregiver_consent_token": cg1_tok,
+                "communication_channel": "WHATSAPP",
+                "language_code": "kn",
+                "recipient_type": "CAREGIVER",
+                "recipient_contact_reference": "caregiver-contact-ref-2",
+            },
+        ).status_code
+        == 403
+    )
+
+    # 4. List communications returns 2 rows for Clinic 1, 404 for Clinic 2
     list_c1 = client.get(
         f"/api/v2/clinics/current/consultations/{cons_id}/communications",
         headers=h_doc1,
     )
     assert list_c1.status_code == 200
-    assert len(list_c1.json()) == 1
-    assert list_c1.json()[0]["id"] == c1_data["id"]
+    assert len(list_c1.json()) == 2
+    assert any(row["id"] == c1_data["id"] for row in list_c1.json())
 
     assert (
         client.get(
@@ -926,6 +1039,7 @@ def test_v2_communication_approval_gate_idempotency_and_isolation(v2_client, see
             headers=h_doc2,
             json={
                 "clinical_record_version_id": v1_id,
+                "consent_token": wa_token,
                 "communication_channel": "WHATSAPP",
                 "language_code": "kn",
                 "recipient_type": "PATIENT",
@@ -939,5 +1053,5 @@ def test_v2_communication_approval_gate_idempotency_and_isolation(v2_client, see
         rows = s.execute(
             select(CommunicationRecord).where(CommunicationRecord.consultation_id == uuid.UUID(cons_id))
         ).scalars().all()
-        assert len(rows) == 1
-        assert rows[0].status == "HANDOFF_INITIATED"
+        assert len(rows) == 2
+        assert all(row.status == "HANDOFF_INITIATED" for row in rows)

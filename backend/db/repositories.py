@@ -38,6 +38,37 @@ from services.auth.base import AuthorizationError, Permission, TenantContext
 from services.auth.context import require_doctor_approver
 
 
+CONSENT_TYPE_PURPOSES: dict[str, str] = {
+    "RECORDING": "ambient_clinical_recording",
+    "AI_PROCESSING": "ai_clinical_processing",
+    "PATIENT_AUDIO_SUMMARY": "patient_audio_summary_generation",
+    "WHATSAPP_COMMUNICATION": "patient_whatsapp_communication",
+    "SMS_COMMUNICATION": "patient_sms_communication",
+    "EMAIL_COMMUNICATION": "patient_email_communication",
+    "CAREGIVER_SHARING": "caregiver_summary_sharing",
+}
+
+COMMUNICATION_CHANNEL_CONSENT_TYPES: dict[str, str] = {
+    "WHATSAPP": "WHATSAPP_COMMUNICATION",
+    "SMS": "SMS_COMMUNICATION",
+    "EMAIL": "EMAIL_COMMUNICATION",
+    "IN_CLINIC": "PATIENT_AUDIO_SUMMARY",
+}
+
+
+def hash_contact_reference(contact_reference: str) -> str:
+    """Return a deterministic SHA-256 reference token without exposing raw contact info."""
+    normalized = (contact_reference or "").strip().lower()
+    return f"recipient_sha256:{hashlib.sha256(normalized.encode('utf-8')).hexdigest()}"
+
+
+def _normalize_optional_contact_reference(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
 class TenantScopedRepository:
     """All clinical and patient reads/writes are scoped to `TenantContext.clinic_id`."""
 
@@ -424,11 +455,28 @@ class TenantScopedRepository:
         purpose: str = "ambient_clinical_recording",
         capture_method: str = "UI_MODAL",
         evidence_reference: Optional[str] = None,
+        recipient_contact_reference: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
         now: Optional[datetime] = None,
     ) -> tuple[ConsentEvent, str]:
         ctx.require_permission(Permission.CONSULTATION_WRITE)
         consultation = cls.get_consultation(session, ctx, consultation_id)
+        normalized_type = (consent_type or "").strip().upper()
+        if normalized_type not in CONSENT_TYPE_PURPOSES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported consent type '{consent_type}'.",
+            )
+        expected_purpose = CONSENT_TYPE_PURPOSES[normalized_type]
+        normalized_purpose = (purpose or "").strip()
+        if normalized_purpose != expected_purpose:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Consent type '{normalized_type}' requires purpose "
+                    f"'{expected_purpose}'."
+                ),
+            )
         effective_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         effective_ttl = settings.CONSENT_TOKEN_TTL_SECONDS if ttl_seconds is None else int(ttl_seconds)
         if effective_ttl < 60 or effective_ttl > 86400:
@@ -437,11 +485,18 @@ class TenantScopedRepository:
                 detail="Consent token TTL must be between 60 and 86400 seconds.",
             )
 
-        raw_token = (
-            secrets.token_urlsafe(24)
-            if decision == "GRANTED" and consent_type == "RECORDING"
-            else ""
-        )
+        normalized_recipient = _normalize_optional_contact_reference(recipient_contact_reference)
+        if normalized_type == "CAREGIVER_SHARING" and decision == "GRANTED" and not normalized_recipient:
+            raise HTTPException(
+                status_code=400,
+                detail="CAREGIVER_SHARING consent requires recipient_contact_reference.",
+            )
+
+        effective_evidence = evidence_reference
+        if normalized_recipient is not None:
+            effective_evidence = hash_contact_reference(normalized_recipient)
+
+        raw_token = secrets.token_urlsafe(24) if decision == "GRANTED" else ""
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest() if raw_token else None
         expires_at = (
             effective_now + timedelta(seconds=effective_ttl)
@@ -452,14 +507,14 @@ class TenantScopedRepository:
             clinic_id=ctx.clinic_id,
             consultation_id=consultation.id,
             patient_id=consultation.patient_id,
-            consent_type=consent_type,
+            consent_type=normalized_type,
             decision=decision,
             consent_version=consent_version,
-            purpose=purpose,
+            purpose=normalized_purpose,
             captured_at=effective_now,
             captured_by_user_id=ctx.user_id,
             capture_method=capture_method,
-            evidence_reference=evidence_reference,
+            evidence_reference=effective_evidence,
             consent_token_hash=token_hash,
             expires_at=expires_at,
         )
@@ -471,9 +526,79 @@ class TenantScopedRepository:
             "CONSENT_RECORDED",
             "consent_event",
             str(event.id),
-            metadata={"consent_type": consent_type, "decision": decision},
+            metadata={
+                "consent_type": normalized_type,
+                "purpose": normalized_purpose,
+                "decision": decision,
+                "recipient_bound": bool(normalized_recipient),
+            },
         )
         return event, raw_token
+
+    @classmethod
+    def verify_consent_token(
+        cls,
+        session: Session,
+        ctx: TenantContext,
+        consultation_id: uuid.UUID,
+        raw_consent_token: Optional[str],
+        *,
+        consent_type: str,
+        purpose: Optional[str] = None,
+        patient_id: Optional[uuid.UUID] = None,
+        recipient_contact_reference: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> ConsentEvent:
+        ctx.require_permission(Permission.CONSULTATION_READ)
+        normalized_type = (consent_type or "").strip().upper()
+        expected_purpose = purpose if purpose is not None else CONSENT_TYPE_PURPOSES.get(normalized_type, "")
+        if not raw_consent_token or not raw_consent_token.strip():
+            raise HTTPException(
+                status_code=403,
+                detail=f"Active '{normalized_type}' consent token is required.",
+            )
+        effective_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        latest = session.execute(
+            select(ConsentEvent)
+            .where(
+                ConsentEvent.clinic_id == ctx.clinic_id,
+                ConsentEvent.consultation_id == consultation_id,
+                ConsentEvent.consent_type == normalized_type,
+            )
+            .order_by(ConsentEvent.captured_at.desc(), ConsentEvent.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if latest is None or latest.decision != "GRANTED" or not latest.consent_token_hash:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Active '{normalized_type}' consent is required.",
+            )
+        if patient_id is not None and latest.patient_id != patient_id:
+            raise HTTPException(status_code=403, detail="Consent does not match the specified patient.")
+        if expected_purpose and latest.purpose != expected_purpose:
+            raise HTTPException(status_code=403, detail="Consent purpose mismatch.")
+        if latest.expires_at is None:
+            raise HTTPException(status_code=403, detail="Consent grant lacks an expiration timestamp.")
+        exp = latest.expires_at if latest.expires_at.tzinfo else latest.expires_at.replace(tzinfo=timezone.utc)
+        if exp <= effective_now:
+            raise HTTPException(status_code=403, detail=f"'{normalized_type}' consent token has expired.")
+        candidate_hash = hashlib.sha256(raw_consent_token.strip().encode("utf-8")).hexdigest()
+        if not secrets.compare_digest(latest.consent_token_hash, candidate_hash):
+            raise HTTPException(status_code=403, detail="Invalid or mismatched patient consent token.")
+        if normalized_type == "CAREGIVER_SHARING":
+            normalized_recipient = _normalize_optional_contact_reference(recipient_contact_reference)
+            if not normalized_recipient or not latest.evidence_reference:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Caregiver sharing requires explicit recipient-bound consent.",
+                )
+            expected_ref = hash_contact_reference(normalized_recipient)
+            if not secrets.compare_digest(latest.evidence_reference, expected_ref):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Caregiver sharing consent does not authorize the requested recipient.",
+                )
+        return latest
 
     @classmethod
     def verify_recording_consent(
@@ -487,33 +612,16 @@ class TenantScopedRepository:
         purpose: str = "ambient_clinical_recording",
         now: Optional[datetime] = None,
     ) -> ConsentEvent:
-        ctx.require_permission(Permission.CONSULTATION_READ)
-        effective_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        latest = session.execute(
-            select(ConsentEvent)
-            .where(
-                ConsentEvent.clinic_id == ctx.clinic_id,
-                ConsentEvent.consultation_id == consultation_id,
-                ConsentEvent.consent_type == "RECORDING",
-            )
-            .order_by(ConsentEvent.captured_at.desc(), ConsentEvent.id.desc())
-            .limit(1)
-        ).scalar_one_or_none()
-        if latest is None or latest.decision != "GRANTED" or not latest.consent_token_hash:
-            raise HTTPException(status_code=403, detail="Active recording consent is required.")
-        if patient_id is not None and latest.patient_id != patient_id:
-            raise HTTPException(status_code=403, detail="Consent does not match the specified patient.")
-        if purpose and latest.purpose != purpose:
-            raise HTTPException(status_code=403, detail="Consent purpose mismatch.")
-        if latest.expires_at is None:
-            raise HTTPException(status_code=403, detail="Consent grant lacks an expiration timestamp.")
-        exp = latest.expires_at if latest.expires_at.tzinfo else latest.expires_at.replace(tzinfo=timezone.utc)
-        if exp <= effective_now:
-            raise HTTPException(status_code=403, detail="Recording consent token has expired.")
-        candidate_hash = hashlib.sha256((raw_consent_token or "").strip().encode("utf-8")).hexdigest()
-        if not secrets.compare_digest(latest.consent_token_hash, candidate_hash):
-            raise HTTPException(status_code=403, detail="Invalid or mismatched patient consent token.")
-        return latest
+        return cls.verify_consent_token(
+            session,
+            ctx,
+            consultation_id,
+            raw_consent_token,
+            consent_type="RECORDING",
+            purpose=purpose,
+            patient_id=patient_id,
+            now=now,
+        )
 
     @classmethod
     def create_transcription_job(
@@ -1140,6 +1248,7 @@ class TenantScopedRepository:
         proposed_value_reference: Optional[str] = None,
     ) -> tuple[ClinicalRecordVersion, ClinicalCorrectionEvent]:
         ctx.require_permission(Permission.CLINICAL_CORRECTION_CONFIRM)
+        require_doctor_approver(ctx)
         cls._lock_consultation(session, ctx, consultation_id)
         orig = cls.get_clinical_record_version(session, ctx, original_version_id)
         if orig.consultation_id != consultation_id:
@@ -1391,6 +1500,10 @@ class TenantScopedRepository:
             session, ctx, consultation_id, clinical_record_version_id
         )
 
+        normalized_contact = _normalize_optional_contact_reference(recipient_contact_reference)
+        normalized_language = (
+            language_code.strip() if language_code is not None and language_code.strip() else None
+        )
         existing = session.execute(
             select(CommunicationRecord)
             .where(
@@ -1399,7 +1512,16 @@ class TenantScopedRepository:
                 CommunicationRecord.clinical_record_version_id == clinical_record_version_id,
                 CommunicationRecord.communication_channel == communication_channel,
                 CommunicationRecord.recipient_type == recipient_type,
-                CommunicationRecord.language_code == language_code,
+                (
+                    CommunicationRecord.language_code.is_(None)
+                    if normalized_language is None
+                    else CommunicationRecord.language_code == normalized_language
+                ),
+                (
+                    CommunicationRecord.recipient_contact_reference.is_(None)
+                    if normalized_contact is None
+                    else CommunicationRecord.recipient_contact_reference == normalized_contact
+                ),
             )
             .order_by(CommunicationRecord.created_at.desc())
             .limit(1)
@@ -1418,12 +1540,12 @@ class TenantScopedRepository:
             clinical_record_version_id=clinical_record_version_id,
             recipient_patient_id=consultation.patient_id,
             recipient_type=recipient_type,
-            recipient_contact_reference=recipient_contact_reference,
+            recipient_contact_reference=normalized_contact,
             communication_channel=communication_channel,
             consent_event_id=consent_event_id,
             status=effective_status,
             provider_reference=provider_reference,
-            language_code=language_code,
+            language_code=normalized_language,
         )
         session.add(rec)
         session.flush()

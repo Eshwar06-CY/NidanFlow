@@ -95,10 +95,14 @@ export function TranscriptPanel({
                         ? 'text-[#D97706]'
                         : seg.speaker === 'Doctor' || seg.speaker === 'Speaker 00'
                         ? 'text-[#0F766E]'
+                        : seg.speaker === 'Attendant'
+                        ? 'text-indigo-700'
                         : 'text-slate-800'
                     }`}
                   >
                     {seg.speaker}
+                    {seg.overlapping_speech ? ' • Overlap' : ''}
+                    {seg.correction_status === 'CORRECTED' ? ' • Corrected' : ''}
                   </span>
                   <span className="font-mono text-slate-400">{seg.time}</span>
                 </div>

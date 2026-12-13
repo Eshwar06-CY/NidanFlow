@@ -51,6 +51,7 @@ def issue_access_token(
         "sub": str(user_id),
         "email": email.strip().lower(),
         "sid": str(session_id),
+        "typ": "access",
         "jti": str(uuid.uuid4()),
         "iss": settings.AUTH_JWT_ISSUER,
         "aud": settings.AUTH_JWT_AUDIENCE,
@@ -88,6 +89,11 @@ class LocalJWTAuthVerifier(AuthVerifier):
             )
         except InvalidTokenError as exc:
             raise AuthenticationError("Invalid or expired access token.") from exc
+
+        if claims.get("typ") == "patient_access" or (
+            "typ" in claims and claims.get("typ") != "access"
+        ):
+            raise AuthenticationError("Patient or unsupported token type rejected on staff endpoint.")
 
         try:
             uuid.UUID(str(claims["sub"]))

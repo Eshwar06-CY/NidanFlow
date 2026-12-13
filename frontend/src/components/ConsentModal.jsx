@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ShieldAlert, ShieldCheck, UserCheck, X } from 'lucide-react';
 
 export const CONSENT_VERSION = '1.0.0';
@@ -12,6 +12,11 @@ export function ConsentModal({
   onCancel,
 }) {
   const [caregiverConsent, setCaregiverConsent] = useState(false);
+
+  // Always reset optional caregiver-sharing consent to unchecked when opened/closed
+  useEffect(() => {
+    setCaregiverConsent(false);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -62,9 +67,10 @@ export function ConsentModal({
               fallback).
             </p>
             <p>
-              <strong className="text-slate-800">Retention policy:</strong> Raw patient audio is
-              not permanently stored; temporary server buffers are removed after processing. Only
-              the clinician-approved summary and prescription are retained in the active session.
+              <strong className="text-slate-800">Retention policy:</strong> Raw consultation
+              recordings are processed temporarily for transcription and are not permanently
+              stored. Generated, clinician-approved patient-facing audio summaries may be retained
+              in private, restricted server storage for authenticated patient playback.
             </p>
           </div>
 

@@ -36,6 +36,7 @@ export function RecordingPanel({
   const [visibleSegmentsCount, setVisibleSegmentsCount] = useState(isDemo ? 1 : 0);
   const [micStatus, setMicStatus] = useState(isDemo ? 'demo' : 'requesting');
   const [micError, setMicError] = useState('');
+  const [micRetryCount, setMicRetryCount] = useState(0);
   const [durationLimitNotice, setDurationLimitNotice] = useState('');
 
   // Live Web Speech API fallback state
@@ -385,7 +386,7 @@ export function RecordingPanel({
         streamRef.current = null;
       }
     };
-  }, [isDemo, liveSarvamReady, selectedLanguage]);
+  }, [isDemo, liveSarvamReady, selectedLanguage, micRetryCount]);
 
   useEffect(() => {
     if (!isCapturing) {
@@ -414,7 +415,7 @@ export function RecordingPanel({
       return undefined;
     }
 
-    const total = consultation.transcript.length;
+    const total = (consultation?.transcript || []).length;
     if (visibleSegmentsCount >= total) {
       return undefined;
     }
@@ -528,13 +529,28 @@ export function RecordingPanel({
         {micError && (
           <div
             role="alert"
-            className="mt-4 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-[#D97706]"
+            className="mt-4 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-[#D97706]"
           >
-            <AlertCircle className="mt-0.5 h-4.5 w-4.5 shrink-0" aria-hidden="true" />
-            <div>
-              <p className="font-semibold">Microphone Access Required</p>
-              <p className="mt-0.5">{micError}</p>
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-4.5 w-4.5 shrink-0" aria-hidden="true" />
+              <div>
+                <p className="font-semibold">Microphone Access Required</p>
+                <p className="mt-0.5">{micError}</p>
+              </div>
             </div>
+            {!isDemo && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMicError('');
+                  setMicStatus('requesting');
+                  setMicRetryCount((n) => n + 1);
+                }}
+                className="cursor-pointer rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+              >
+                Retry Microphone
+              </button>
+            )}
           </div>
         )}
 
@@ -580,7 +596,7 @@ export function RecordingPanel({
 
         <div className="mt-5 flex flex-wrap items-center gap-2">
           <span className="text-xs font-medium text-slate-500">Detected Signals:</span>
-          {consultation.detectedPills.map((pill) => (
+          {(consultation?.detectedPills || []).map((pill) => (
             <span
               key={pill.label}
               className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${

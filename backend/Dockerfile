@@ -11,7 +11,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 RUN adduser --disabled-password --gecos "" --uid 10001 appuser \
-    && chown -R appuser:appuser /app
+    && mkdir -p /app/private_audio \
+    && chown -R appuser:appuser /app /app/private_audio
 
 USER appuser
 

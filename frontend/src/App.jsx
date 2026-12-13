@@ -1,6 +1,7 @@
 import { Suspense, lazy } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { WorkflowErrorBoundary } from './components/WorkflowErrorBoundary';
 import { resolveProtectedClinicRoute } from './utils/workspaceNavigation';
 import { LandingPage } from './pages/LandingPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -41,6 +42,11 @@ const ClinicDashboardPage = lazy(() =>
     default: m.ClinicDashboardPage,
   }))
 );
+const PatientPortalPage = lazy(() =>
+  import('./pages/patient/PatientPortalPage').then((m) => ({
+    default: m.PatientPortalPage,
+  }))
+);
 
 function PageLoader() {
   return (
@@ -68,14 +74,16 @@ export default function App() {
   return (
     <AuthProvider>
       <BrowserRouter>
-        <Suspense fallback={<PageLoader />}>
-          <Routes>
+        <WorkflowErrorBoundary>
+          <Suspense fallback={<PageLoader />}>
+            <Routes>
             <Route path="/" element={<LandingPage />} />
             <Route path="/product" element={<ProductPage />} />
             <Route path="/features" element={<FeaturesPage />} />
             <Route path="/about" element={<AboutPage />} />
             <Route path="/for-clinics" element={<ForClinicsPage />} />
             <Route path="/contact" element={<ContactPage />} />
+            <Route path="/patient" element={<PatientPortalPage />} />
 
             <Route path="/clinic/login" element={<ClinicLoginPage />} />
             <Route path="/clinic/register" element={<ClinicRegisterPage />} />
@@ -92,8 +100,9 @@ export default function App() {
 
             <Route path="/workspace" element={<DashboardPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Suspense>
+            </Routes>
+          </Suspense>
+        </WorkflowErrorBoundary>
       </BrowserRouter>
     </AuthProvider>
   );

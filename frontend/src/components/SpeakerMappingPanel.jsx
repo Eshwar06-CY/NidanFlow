@@ -14,15 +14,43 @@ const ROLE_OPTIONS = [
   { value: 'UNKNOWN', label: 'UNKNOWN (Unassigned)' },
   { value: 'DOCTOR', label: 'DOCTOR (Clinician)' },
   { value: 'PATIENT', label: 'PATIENT (Primary)' },
-  { value: 'CAREGIVER', label: 'CAREGIVER (Optional)' },
+  { value: 'ATTENDANT', label: 'ATTENDANT (Family / Companion)' },
+  { value: 'CAREGIVER', label: 'CAREGIVER (Legacy / Optional)' },
 ];
 
 const ROLE_BADGE_STYLES = {
   DOCTOR: 'border-teal-200 bg-teal-50 text-[#0F766E]',
   PATIENT: 'border-sky-200 bg-sky-50 text-sky-800',
+  ATTENDANT: 'border-indigo-200 bg-indigo-50 text-indigo-800',
   CAREGIVER: 'border-violet-200 bg-violet-50 text-violet-800',
   UNKNOWN: 'border-amber-200 bg-amber-50 text-[#D97706]',
 };
+
+function detectOverlappingSegmentIds(segments) {
+  const timed = segments
+    .map((seg, idx) => ({
+      id: seg.segment_id || `seg-${idx + 1}`,
+      speakerId: seg.speaker_id ? String(seg.speaker_id).trim() : null,
+      start: seg.start_time,
+      end: seg.end_time,
+    }))
+    .filter((item) => typeof item.start === 'number' && typeof item.end === 'number' && item.end > item.start);
+
+  const overlapping = new Set();
+  for (let i = 0; i < timed.length; i += 1) {
+    for (let j = i + 1; j < timed.length; j += 1) {
+      const a = timed[i];
+      const b = timed[j];
+      if (a.start < b.end && b.start < a.end) {
+        if (!a.speakerId || !b.speakerId || a.speakerId !== b.speakerId || a.speakerId.toUpperCase() === 'UNKNOWN') {
+          overlapping.add(a.id);
+          overlapping.add(b.id);
+        }
+      }
+    }
+  }
+  return overlapping;
+}
 
 function formatTimeRange(start, end) {
   const fmt = (val) => {
@@ -118,6 +146,16 @@ export function SpeakerMappingPanel({
     }));
     onConfirm(mappings, overridesList);
   };
+
+  const overlappingIds = useMemo(() => {
+    const detected = detectOverlappingSegmentIds(segments);
+    segments.forEach((seg) => {
+      if (seg.overlapping_speech && seg.segment_id) {
+        detected.add(seg.segment_id);
+      }
+    });
+    return detected;
+  }, [segments]);
 
   const hasSpeakers = diarizationAvailable && speakerGroups.length > 0;
 
@@ -265,6 +303,20 @@ export function SpeakerMappingPanel({
         </div>
       )}
 
+      {overlappingIds.size > 0 && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" aria-hidden="true" />
+          <span>
+            <strong>Overlapping Speech Detected:</strong> {overlappingIds.size} transcript{' '}
+            {overlappingIds.size === 1 ? 'segment overlaps' : 'segments overlap'} with another
+            speaker&apos;s timestamp range. Review attribution carefully or apply segment overrides.
+          </span>
+        </div>
+      )}
+
       {segments.length > 0 && (
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -286,10 +338,21 @@ export function SpeakerMappingPanel({
                 : 'UNKNOWN';
               const overrideRole = segmentOverrides[seg.segment_id];
               const role = overrideRole || speakerRole;
+              const isOverlapping = overlappingIds.has(seg.segment_id) || Boolean(seg.overlapping_speech);
+              const isAmbiguous =
+                role === 'UNKNOWN' ||
+                !seg.speaker_id ||
+                String(seg.speaker_id).toUpperCase() === 'UNKNOWN' ||
+                isOverlapping ||
+                Boolean(seg.ambiguous_attribution);
               return (
                 <div
                   key={seg.segment_id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50 px-3 py-2"
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 ${
+                    isOverlapping
+                      ? 'border-amber-200 bg-amber-50/50'
+                      : 'border-slate-100 bg-slate-50'
+                  }`}
                 >
                   <div className="flex flex-wrap items-baseline gap-2">
                     <span className="font-mono text-xs text-slate-400">
@@ -304,6 +367,21 @@ export function SpeakerMappingPanel({
                       {seg.speaker_id ? ` (${seg.speaker_id})` : ''}
                       {overrideRole ? ' • Override' : ''}
                     </span>
+                    {isOverlapping && (
+                      <span className="rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                        Overlap
+                      </span>
+                    )}
+                    {isAmbiguous && !isOverlapping && (
+                      <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-[#D97706]">
+                        Ambiguous
+                      </span>
+                    )}
+                    {typeof seg.attribution_confidence === 'number' && (
+                      <span className="font-mono text-[10px] text-slate-400">
+                        conf {Math.round(seg.attribution_confidence * 100)}%
+                      </span>
+                    )}
                     <span className="text-slate-800">{seg.text}</span>
                   </div>
 

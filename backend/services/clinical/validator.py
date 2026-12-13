@@ -288,8 +288,9 @@ class ClinicalValidationEngine:
             if resolved_role == SpeakerRole.PATIENT:
                 historical_medications.append(f"{med_desc} (Patient-mentioned)")
                 continue
-            if resolved_role == SpeakerRole.CAREGIVER:
-                caregiver_context.append(f"Caregiver-mentioned medication: {med_desc}")
+            if resolved_role in (SpeakerRole.CAREGIVER, SpeakerRole.ATTENDANT):
+                label = "Attendant" if resolved_role == SpeakerRole.ATTENDANT else "Caregiver"
+                caregiver_context.append(f"{label}-mentioned medication: {med_desc}")
                 continue
             if enforce_speaker_roles and resolved_role != SpeakerRole.DOCTOR:
                 unassigned_flags.append(

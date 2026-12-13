@@ -301,7 +301,7 @@ class SpeakerMapping(Base):
             ondelete="RESTRICT", name="fk_speaker_mapping_consultation_scope"
         ),
         UniqueConstraint("consultation_id", "speaker_id", "mapping_version", name="uq_speaker_mapping_version"),
-        CheckConstraint("assigned_role IN ('DOCTOR','PATIENT','CAREGIVER','UNKNOWN')", name="ck_speaker_role"),
+        CheckConstraint("assigned_role IN ('DOCTOR','PATIENT','CAREGIVER','ATTENDANT','UNKNOWN')", name="ck_speaker_role"),
         Index("ix_speaker_mappings_clinic_consultation", "clinic_id", "consultation_id"),
     )
 
@@ -569,3 +569,95 @@ class PasswordResetToken(Base):
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PatientAccount(Base):
+    """Separate patient portal authentication identity linked 1:1 to a Patient record."""
+
+    __tablename__ = "patient_accounts"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    patient_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("patients.id", ondelete="RESTRICT"), nullable=False, unique=True
+    )
+    email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="ACTIVE")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+    __table_args__ = (
+        CheckConstraint("status IN ('ACTIVE','SUSPENDED','REVOKED')", name="ck_patient_account_status"),
+    )
+
+
+class PatientActivationToken(Base):
+    """Clinic-issued, expiring, single-use SHA-256 token authorizing patient account activation (AUD-001)."""
+
+    __tablename__ = "patient_activation_tokens"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("clinics.id", ondelete="RESTRICT"), nullable=False
+    )
+    patient_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("patients.id", ondelete="RESTRICT"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    __table_args__ = (
+        CheckConstraint("length(token_hash) = 64", name="ck_pat_activation_token_hash_len"),
+    )
+
+
+class PatientReminder(Base):
+    """Idempotent, consent-aware medication/follow-up/care-instruction reminder (NF-INNOVATION-04)."""
+
+    __tablename__ = "patient_reminders"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    patient_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("patients.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    consultation_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    clinical_record_version_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    reminder_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    channel: Mapped[str] = mapped_column(String(24), nullable=False, default="PWA_PUSH")
+    title: Mapped[str] = mapped_column(String(240), nullable=False)
+    schedule_text: Mapped[str] = mapped_column(String(240), nullable=False)
+    scheduled_for: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="Asia/Kolkata")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING_PROVIDER")
+    provider_configured: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    provider_reference: Mapped[str | None] = mapped_column(String(255))
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["clinic_id", "consultation_id"], ["consultations.clinic_id", "consultations.id"],
+            ondelete="RESTRICT", name="fk_reminder_consultation_scope",
+        ),
+        ForeignKeyConstraint(
+            ["clinic_id", "clinical_record_version_id"],
+            ["clinical_record_versions.clinic_id", "clinical_record_versions.id"],
+            ondelete="RESTRICT", name="fk_reminder_version_scope",
+        ),
+        UniqueConstraint("patient_id", "idempotency_key", name="uq_patient_reminder_idempotency"),
+        CheckConstraint(
+            "reminder_type IN ('MEDICATION','FOLLOW_UP','CARE_INSTRUCTION')",
+            name="ck_reminder_type",
+        ),
+        CheckConstraint(
+            "channel IN ('WHATSAPP','SMS','PWA_PUSH')",
+            name="ck_reminder_channel",
+        ),
+        CheckConstraint(
+            "status IN ('SCHEDULED','PENDING_PROVIDER','SENT','FAILED','CANCELLED')",
+            name="ck_reminder_status",
+        ),
+        Index("ix_patient_reminders_clinic_patient", "clinic_id", "patient_id"),
+    )

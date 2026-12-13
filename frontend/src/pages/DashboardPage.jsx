@@ -15,8 +15,11 @@ import { useAuth } from '../context/AuthContext';
 import { DEMO_SCENARIOS } from '../data/demoScenarios';
 import { checkBackendHealth, fetchProviderStatus } from '../services/healthService';
 import {
+  approveConsultation,
   extractTenantClinicalRecord,
+  getClinicalContentHash,
   getTenantTranscriptionStatus,
+  listConsultations,
   recordTenantConsent,
   saveTenantSpeakerMapping,
   submitTenantTranscription,
@@ -277,6 +280,7 @@ export function DashboardPage() {
       roleAttributedSegments: [],
       rawSttResult: null,
       transcript: [],
+      detectedPills: [],
       sourceEvidence: [],
       historicalMedications: [],
       allergies: [],
@@ -335,6 +339,7 @@ export function DashboardPage() {
       language: latestVer?.detected_language || pat?.preferred_language || 'auto',
       hasDiarizedSpeakers: segs.length > 0,
       speakerMappingConfirmed: Boolean(maps.length > 0),
+      detectedPills: [],
       speakerMappings: maps.map((m) => ({
         speaker_id: m.speaker_id,
         assigned_role: m.assigned_role,
@@ -364,6 +369,8 @@ export function DashboardPage() {
         : null,
       clinicalRecordVersionId: latestVer?.id || null,
       versionNumber: latestVer?.version_number || null,
+      serverContentHash: latestVer?.content_hash || bundle.active_approval?.content_hash || null,
+      approvalId: bundle.active_approval?.id || null,
       prescriptionIntent: latestVer?.prescription_intent || 'NOT_YET_DOCUMENTED',
       historicalMedications: latestVer?.historical_medications || [],
       allergies: latestVer?.allergies || [],
@@ -416,7 +423,7 @@ export function DashboardPage() {
   };
 
   const handleAcceptConsent = async ({ caregiverSharingAccepted }) => {
-    if (!pendingConsentDraft) return;
+    if (!pendingConsentDraft || isRecordingConsent) return;
     if (!isAuthenticated || !clinicId) {
       setConsentError('Authenticated clinic session required before recording consent.');
       return;
@@ -442,6 +449,12 @@ export function DashboardPage() {
 
       setActiveConsultation({
         ...pendingConsentDraft,
+        detectedPills: Array.isArray(pendingConsentDraft.detectedPills)
+          ? pendingConsentDraft.detectedPills
+          : [],
+        transcript: Array.isArray(pendingConsentDraft.transcript)
+          ? pendingConsentDraft.transcript
+          : [],
         consent: consentRecord,
       });
       setPendingConsentDraft(null);
@@ -450,7 +463,7 @@ export function DashboardPage() {
       setLastActiveStage('LISTENING');
       setConsultationState('LISTENING');
     } catch (err) {
-      setConsentError(err.message);
+      setConsentError(err?.message || 'Unable to record patient consent. Please try again.');
     } finally {
       setIsRecordingConsent(false);
     }
@@ -714,6 +727,8 @@ export function DashboardPage() {
           ...mapLiveResponseToConsultation(proc, prev, sttResult),
           clinicalRecordVersionId: extractResp.clinical_record_version_id,
           versionNumber: extractResp.version_number,
+          serverContentHash: extractResp.content_hash || null,
+          approvalId: null,
           speakerMappings: mappings,
           roleAttributedSegments,
         }));
@@ -768,13 +783,42 @@ export function DashboardPage() {
   const handleApprove = async () => {
     if (!verificationState.canApprove || !activeConsultation) return;
 
-    // Live Mode approval requires a server-issued canonical content_hash from the V2 backend
-    // (`WP-03C.3.3-C` cutover). Never fall back to unauthenticated legacy R1 approval.
+    // Live Mode approval calls the authenticated V2 endpoint with a server-returned
+    // canonical SHA-256 content_hash. Never fall back to unauthenticated legacy R1 approval.
     if (activeConsultation.isLive && !activeConsultation.isDemo) {
-      setProcessingError(
-        'Authenticated V2 clinical approval (with server-returned canonical content_hash), corrections, and TTS synthesis are pending the WP-03C.3.3-C backend cutover. Record remains saved as DRAFT.'
-      );
-      return;
+      if (!activeClinicId || !activeConsultation.clinicalRecordVersionId) {
+        setProcessingError(
+          'Cannot approve yet: missing active clinic context or persisted clinical record version.'
+        );
+        return;
+      }
+      setProcessingError('');
+      try {
+        const hashResp = await getClinicalContentHash({
+          clinicId: activeClinicId,
+          consultationId: activeConsultation.id,
+          versionId: activeConsultation.clinicalRecordVersionId,
+        });
+        const approveResp = await approveConsultation({
+          clinicId: activeClinicId,
+          consultationId: activeConsultation.id,
+          clinicalRecordVersionId: activeConsultation.clinicalRecordVersionId,
+          contentHash: hashResp.content_hash,
+        });
+        setActiveConsultation((prev) =>
+          prev
+            ? {
+                ...prev,
+                serverContentHash: approveResp.content_hash || hashResp.content_hash,
+                approvalId: approveResp.approval_id,
+              }
+            : prev
+        );
+      } catch (err) {
+        setIsApproved(false);
+        setProcessingError(err.message || 'Clinical approval failed. Record remains saved as DRAFT.');
+        return;
+      }
     }
 
     setIsApproved(true);
@@ -1099,16 +1143,27 @@ export function DashboardPage() {
                 ) : (
                   <div
                     role="status"
-                    className="flex items-start gap-2.5 border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950"
+                    className="flex items-start gap-2.5 border border-[#0F766E]/30 bg-[#E6EFEA]/70 p-4 text-xs text-[#0F1E2E]"
                   >
-                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
-                    <p>
-                      <strong>Pending V2 backend cutover (WP-03C.3.3-C):</strong> Authenticated
-                      voice/manual corrections, server-returned canonical{' '}
-                      <code>content_hash</code> for doctor approval, approval-gated TTS synthesis,
-                      and persistent patient communication are not yet enabled in Live Mode. No
-                      legacy unauthenticated endpoints are called.
-                    </p>
+                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#0F766E]" aria-hidden="true" />
+                    <div className="space-y-1">
+                      <p>
+                        <strong>Authenticated V2 Clinical Integrity Active:</strong> Doctor
+                        approval fetches the server-computed canonical SHA-256{' '}
+                        <code>content_hash</code> before persisting approval. Synthesis and
+                        patient sharing require explicit doctor approval.
+                      </p>
+                      {activeConsultation.serverContentHash && (
+                        <p className="font-mono text-[11px] text-[#4A5A6A] break-all">
+                          SHA-256: {activeConsultation.serverContentHash}
+                        </p>
+                      )}
+                      {activeConsultation.approvalId && (
+                        <p className="text-[11px] font-semibold text-[#0F766E]">
+                          Approval ID: {activeConsultation.approvalId}
+                        </p>
+                      )}
+                    </div>
                   </div>
                 )}
                 <ClinicalNoteCard

@@ -56,7 +56,8 @@ def _attach_pool_reset_listener(engine: Engine) -> Engine:
             with dbapi_connection.cursor() as cursor:
                 cursor.execute(
                     "SELECT pg_catalog.set_config('app.current_clinic_id', '', false), "
-                    "pg_catalog.set_config('app.current_user_id', '', false)"
+                    "pg_catalog.set_config('app.current_user_id', '', false), "
+                    "pg_catalog.set_config('app.current_patient_id', '', false)"
                 )
             dbapi_connection.commit()
     return engine
