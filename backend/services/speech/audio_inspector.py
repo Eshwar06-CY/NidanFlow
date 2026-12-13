@@ -1,11 +1,44 @@
 import io
 import struct
 import wave
-from typing import Optional
+from typing import Optional, Protocol
 
 import mutagen
 
 from services.exceptions import AudioValidationError
+
+
+class _ChunkReadableUpload(Protocol):
+    async def read(self, size: int = -1) -> bytes: ...
+
+
+async def read_bounded_upload(
+    upload: _ChunkReadableUpload,
+    max_bytes: int,
+    chunk_size: int = 65536,
+) -> bytes:
+    """Read an uploaded audio stream in bounded chunks, failing fast before unbounded RAM growth."""
+    if max_bytes <= 0:
+        raise AudioValidationError("Configured upload byte limit must be positive.")
+
+    buf = bytearray()
+    read_size = min(chunk_size, max_bytes + 1)
+    while True:
+        chunk = await upload.read(read_size)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            buf.clear()
+            max_mb = max(1, max_bytes // (1024 * 1024))
+            raise AudioValidationError(
+                f"Audio file exceeds the maximum allowed size of {max_mb} MB."
+            )
+
+    if not buf:
+        raise AudioValidationError("Uploaded audio file is empty.")
+
+    return bytes(buf)
 
 
 def _read_ebml_vint(data: bytes, pos: int, mask_first_bit: bool = True) -> tuple[int, int, bool]:

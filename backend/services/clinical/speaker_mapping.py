@@ -5,6 +5,7 @@ from typing import Optional
 from schemas.speaker import (
     AttributionStatus,
     RoleAttributedSegment,
+    SegmentRoleOverride,
     SpeakerMappingEntry,
     SpeakerRole,
 )
@@ -57,17 +58,36 @@ class SpeakerMappingStore:
     def derive_role_attributed_segments(
         segments: list[dict],
         role_map: dict[str, SpeakerRole],
+        segment_overrides: Optional[list[SegmentRoleOverride]] = None,
     ) -> list[RoleAttributedSegment]:
+        override_map: dict[str, SpeakerRole] = {}
+        for ov in segment_overrides or []:
+            sid = ov.segment_id.strip()
+            if not sid:
+                raise AudioValidationError("Segment ID in override cannot be empty.")
+            if sid in override_map:
+                raise AudioValidationError(f"Duplicate role override for segment '{sid}'.")
+            override_map[sid] = ov.assigned_role
+
         derived: list[RoleAttributedSegment] = []
+        seen_ids: set[str] = set()
         for idx, seg in enumerate(segments):
             seg_id = str(seg.get("segment_id") or f"seg-{idx + 1:03d}")
+            seen_ids.add(seg_id)
             raw_spk = seg.get("speaker_id")
             speaker_id = str(raw_spk).strip() if raw_spk is not None and str(raw_spk).strip() else None
             text = str(seg.get("text") or "").strip()
             if not text:
                 continue
 
-            if speaker_id is None:
+            if seg_id in override_map:
+                assigned_role = override_map[seg_id]
+                status = (
+                    AttributionStatus.UNASSIGNED
+                    if assigned_role == SpeakerRole.UNKNOWN
+                    else AttributionStatus.CONFIRMED
+                )
+            elif speaker_id is None:
                 assigned_role = SpeakerRole.UNKNOWN
                 status = AttributionStatus.UNAVAILABLE
             else:
@@ -89,6 +109,12 @@ class SpeakerMappingStore:
                     attribution_status=status,
                 )
             )
+
+        unknown_overrides = set(override_map.keys()) - seen_ids
+        if unknown_overrides:
+            raise AudioValidationError(
+                f"Segment override references unknown segment_id(s): {', '.join(sorted(unknown_overrides))}."
+            )
         return derived
 
     def save_mapping(
@@ -96,9 +122,12 @@ class SpeakerMappingStore:
         consultation_id: str,
         mappings: list[SpeakerMappingEntry],
         segments: list[dict],
+        segment_overrides: Optional[list[SegmentRoleOverride]] = None,
     ) -> ConfirmedSpeakerMapping:
         role_map = self.validate_mappings(mappings)
-        attributed = self.derive_role_attributed_segments(segments, role_map)
+        attributed = self.derive_role_attributed_segments(
+            segments, role_map, segment_overrides=segment_overrides
+        )
         record = ConfirmedSpeakerMapping(
             consultation_id=consultation_id.strip(),
             mappings=list(mappings),

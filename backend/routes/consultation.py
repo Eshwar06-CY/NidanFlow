@@ -21,9 +21,9 @@ from schemas.correction import (
     CorrectionInterpretResponse,
     VoiceCorrectionTranscribeResponse,
 )
-from schemas.prescription import ExtractedPrescriptionItem, ValidationStatus
+from schemas.prescription import ExtractedPrescriptionItem, PrescriptionIntent, ValidationStatus
 from schemas.speech import TranscriptionJobStatusResponse, TranscriptionJobSubmitResponse
-from schemas.speaker import SpeakerRoleMappingRequest, SpeakerRoleMappingResponse
+from schemas.speaker import SpeakerRole, SpeakerRoleMappingRequest, SpeakerRoleMappingResponse
 from services.clinical.approval_store import approval_store
 from services.clinical.consent_store import consent_store
 from services.clinical.gemini_extractor import GeminiClinicalExtractor
@@ -36,8 +36,9 @@ from services.clinical.voice_correction import (
 from services.exceptions import NidanFlowServiceError
 from services.orchestration.consultation_pipeline import (
     ConsultationPipeline,
-    _normalize_summary_language,
+    build_consultation_process_response,
 )
+from services.speech.audio_inspector import read_bounded_upload
 from services.speech.job_store import job_store
 from services.speech.sarvam_batch_stt import SarvamBatchSTTProvider
 from services.speech.sarvam_stt import SarvamSTTProvider
@@ -77,12 +78,12 @@ async def submit_consultation_transcription(
     if not consent_ok:
         raise HTTPException(status_code=403, detail=reason)
 
-    audio_bytes = await file.read()
     content_type = file.content_type or ""
     filename = file.filename or "consultation.webm"
     cons_id = consultation_id.strip()
 
     try:
+        audio_bytes = await read_bounded_upload(file, settings.MAX_BATCH_UPLOAD_BYTES)
         _, verified_duration = SarvamSTTProvider.validate_audio_input(
             audio_bytes,
             content_type,
@@ -213,6 +214,7 @@ def save_speaker_role_mapping(payload: SpeakerRoleMappingRequest) -> SpeakerRole
             consultation_id=payload.consultation_id,
             mappings=payload.mappings,
             segments=payload.segments,
+            segment_overrides=payload.segment_overrides,
         )
     except NidanFlowServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
@@ -252,6 +254,7 @@ async def extract_clinical_note_from_transcript(
             transcript=payload.transcript,
             detected_language=payload.detected_language,
             role_attributed_segments=role_segments or None,
+            language_preference=payload.language_preference,
         )
     except NidanFlowServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
@@ -260,45 +263,14 @@ async def extract_clinical_note_from_transcript(
         extraction,
         role_attributed_segments=role_segments or None,
     )
-    summary_lang = _normalize_summary_language(payload.detected_language, "auto")
-    localized_summary = (
-        extraction.patient_summary_hi if summary_lang == "hi" else extraction.patient_summary_kn
-    ) or extraction.patient_advice or extraction.patient_summary_en or ""
-    english_summary = (
-        extraction.patient_summary_en
-        or extraction.patient_advice
-        or "Please follow the clinician-approved instructions."
-    )
 
-    return ConsultationProcessResponse(
+    return build_consultation_process_response(
         consultation_id=payload.consultation_id.strip(),
-        processing_mode="live",
-        transcript=extraction.vernacular_transcript or payload.transcript,
-        english_transcript=extraction.english_transcript,
+        transcript=payload.transcript,
         detected_language=payload.detected_language,
-        clinical_note=ClinicalNoteOut(
-            chief_complaint=extraction.chief_complaint,
-            symptom_duration=extraction.symptom_duration,
-            vitals=extraction.vitals_detected,
-            clinical_assessment=extraction.clinical_assessment,
-        ),
-        prescription=validation.prescription,
-        patient_summary=PatientSummaryOut(
-            language=summary_lang,
-            localized_text=localized_summary,
-            english_text=english_summary,
-        ),
-        validation_status=validation.validation_status,
-        low_confidence_fields=validation.low_confidence_fields,
-        missing_fields=validation.missing_fields,
-        clarification_required=validation.clarification_required,
-        source_evidence=extraction.source_evidence,
-        historical_medications=validation.historical_medications,
-        allergies=extraction.allergies,
-        medical_history=extraction.medical_history,
-        caregiver_context=validation.caregiver_context,
-        unassigned_clinical_flags=validation.unassigned_clinical_flags,
-        field_provenance=extraction.field_provenance,
+        extraction=extraction,
+        validation=validation,
+        language_preference=payload.language_preference,
         role_attributed_segments=role_segments,
         speaker_mapping_confirmed=mapping_confirmed,
     )
@@ -317,9 +289,9 @@ async def process_consultation(
     if not consent_ok:
         raise HTTPException(status_code=403, detail=reason)
 
-    audio_bytes = await file.read()
     pipeline = ConsultationPipeline()
     try:
+        audio_bytes = await read_bounded_upload(file, settings.MAX_AUDIO_UPLOAD_BYTES)
         return await pipeline.process_consultation(
             audio_bytes=audio_bytes,
             filename=file.filename or "consultation.webm",
@@ -340,6 +312,42 @@ def approve_consultation(payload: ConsultationApproveRequest) -> ConsultationApp
             status_code=400,
             detail="Explicit clinician confirmation (doctor_confirmed=true) is required.",
         )
+
+    generic_placeholders = {"please follow the clinician-approved instructions."}
+    localized_summary_text = (payload.patient_summary.localized_text or "").strip()
+    english_summary_text = (payload.patient_summary.english_text or "").strip()
+    if (
+        not localized_summary_text
+        or localized_summary_text.lower() in generic_placeholders
+        or not english_summary_text
+        or english_summary_text.lower() in generic_placeholders
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot approve consultation while patient explanation or English reference summary is missing or placeholder.",
+        )
+
+    if payload.unassigned_clinical_flags:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot approve consultation while unassigned (UNKNOWN) clinical statements remain unresolved.",
+        )
+
+    saved_mapping = speaker_mapping_store.get_mapping(payload.consultation_id)
+    if saved_mapping and saved_mapping.role_attributed_segments:
+        has_unknown = any(
+            seg.assigned_role == SpeakerRole.UNKNOWN
+            for seg in saved_mapping.role_attributed_segments
+        )
+        has_doctor = any(
+            seg.assigned_role == SpeakerRole.DOCTOR
+            for seg in saved_mapping.role_attributed_segments
+        )
+        if has_unknown and not has_doctor:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot approve consultation while speaker attribution is unresolved.",
+            )
 
     extracted_items = [
         ExtractedPrescriptionItem(
@@ -390,9 +398,9 @@ async def transcribe_voice_correction_command(
             detail="Only clinician-initiated voice commands can request clinical corrections.",
         )
 
-    audio_bytes = await file.read()
     stt = SarvamSTTProvider()
     try:
+        audio_bytes = await read_bounded_upload(file, settings.MAX_AUDIO_UPLOAD_BYTES)
         stt_res = await stt.transcribe(
             audio_bytes=audio_bytes,
             filename=file.filename or "correction.webm",

@@ -223,6 +223,11 @@ export function createLiveConsultationDraft(language) {
     badge: 'Live Mic',
     language: effectiveLang,
     isLive: true,
+    extractionStatus: 'NOT_ASSESSED',
+    validationStatus: 'NOT_ASSESSED',
+    missingFields: [],
+    lowConfidenceFields: [],
+    clarificationRequired: false,
     noiseWarning: null,
     detectedPills: [
       { label: 'Mode', value: 'Live Microphone Capture', tone: 'teal' },

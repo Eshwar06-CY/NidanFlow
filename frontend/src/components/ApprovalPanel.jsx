@@ -1,10 +1,31 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CheckCircle2, Lock } from 'lucide-react';
 
-export function ApprovalPanel({ canApprove, isApproved, onApprove }) {
+/**
+ * ApprovalPanel — final clinician confirmation gate.
+ *
+ * Props:
+ *   canApprove        {boolean} — Whether all clinical fields pass verification.
+ *   isApproved        {boolean} — Whether approval has already been recorded.
+ *   onApprove         {Function} — Callback when the approval button is clicked.
+ *   isAwaitingClinician {boolean} — True when no doctor speech was detected yet.
+ */
+export function ApprovalPanel({ canApprove, isApproved, onApprove, isAwaitingClinician = false }) {
   const [confirmedByDoctor, setConfirmedByDoctor] = useState(isApproved);
 
+  useEffect(() => {
+    setConfirmedByDoctor(Boolean(isApproved));
+  }, [isApproved]);
+
   const buttonDisabled = !canApprove || !confirmedByDoctor;
+
+  // Contextual blocked message depending on what is preventing approval.
+  function blockedLabel() {
+    if (isAwaitingClinician) {
+      return 'Complete Clinical Assessment to Approve';
+    }
+    return 'Resolve Issues to Approve';
+  }
 
   return (
     <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
@@ -40,7 +61,7 @@ export function ApprovalPanel({ canApprove, isApproved, onApprove }) {
         ) : (
           <>
             <Lock className="h-4.5 w-4.5" aria-hidden="true" />
-            <span>Resolve Prescription Uncertainty to Approve</span>
+            <span>{blockedLabel()}</span>
           </>
         )}
       </button>

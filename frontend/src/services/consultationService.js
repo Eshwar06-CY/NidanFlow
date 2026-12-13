@@ -52,6 +52,16 @@ export async function recordConsultationConsent({
   return data;
 }
 
+function inferAudioExtension(mimeType = '') {
+  const normalized = mimeType.toLowerCase();
+  if (normalized.includes('wav')) return 'wav';
+  if (normalized.includes('ogg')) return 'ogg';
+  if (normalized.includes('mp4') || normalized.includes('m4a')) return 'm4a';
+  if (normalized.includes('mpeg') || normalized.includes('mp3')) return 'mp3';
+  if (normalized.includes('flac')) return 'flac';
+  return 'webm';
+}
+
 /**
  * Submit consultation audio for sync (<=30s) or batch (>30s..<=600s) diarized transcription.
  */
@@ -63,7 +73,7 @@ export async function submitConsultationTranscription({
   consentToken,
 }) {
   const formData = new FormData();
-  const extension = (audioBlob.type || '').includes('wav') ? 'wav' : 'webm';
+  const extension = inferAudioExtension(audioBlob.type);
   formData.append('file', audioBlob, `consultation.${extension}`);
   formData.append('language', language || 'auto');
   if (typeof durationSeconds === 'number') {
@@ -122,6 +132,7 @@ export async function saveSpeakerRoleMapping({
   consentToken,
   mappings,
   segments,
+  segmentOverrides = [],
 }) {
   const response = await fetch(`${API_BASE_URL}/api/consultations/speaker-mapping`, {
     method: 'POST',
@@ -134,6 +145,7 @@ export async function saveSpeakerRoleMapping({
       consent_token: consentToken,
       mappings: mappings || [],
       segments: segments || [],
+      segment_overrides: segmentOverrides || [],
     }),
   });
 
@@ -153,6 +165,7 @@ export async function extractClinicalNote({
   consentToken,
   transcript,
   detectedLanguage,
+  languagePreference = 'auto',
   roleAttributedSegments = [],
   speakerMappings = [],
 }) {
@@ -167,6 +180,7 @@ export async function extractClinicalNote({
       consent_token: consentToken,
       transcript,
       detected_language: detectedLanguage || 'en-IN',
+      language_preference: languagePreference || 'auto',
       role_attributed_segments: roleAttributedSegments,
       speaker_mappings: speakerMappings,
     }),
@@ -225,6 +239,7 @@ export async function approveConsultation({
   patientSummary,
   prescription,
   speakerMappings = [],
+  unassignedClinicalFlags = [],
 }) {
   const response = await fetch(`${API_BASE_URL}/api/consultations/approve`, {
     method: 'POST',
@@ -235,6 +250,7 @@ export async function approveConsultation({
     body: JSON.stringify({
       consultation_id: consultationId,
       doctor_confirmed: true,
+      unassigned_clinical_flags: unassignedClinicalFlags,
       ...serializeApprovalPayload(patientSummary, prescription, speakerMappings),
     }),
   });
@@ -291,7 +307,7 @@ export async function transcribeVoiceCorrection({
   durationSeconds,
 }) {
   const formData = new FormData();
-  const extension = (audioBlob.type || '').includes('wav') ? 'wav' : 'webm';
+  const extension = inferAudioExtension(audioBlob.type);
   formData.append('file', audioBlob, `correction.${extension}`);
   formData.append('language', language);
   formData.append('initiator_role', 'DOCTOR');

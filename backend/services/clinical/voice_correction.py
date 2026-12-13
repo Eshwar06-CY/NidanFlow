@@ -1,3 +1,4 @@
+import asyncio
 import copy
 from datetime import datetime, timezone
 import re
@@ -181,7 +182,8 @@ class VoiceCorrectionInterpreter:
             http_options=types.HttpOptions(timeout=int(settings.PROVIDER_TIMEOUT_SECONDS * 1000)),
         )
         try:
-            response = client.models.generate_content(
+            response = await asyncio.to_thread(
+                client.models.generate_content,
                 model=self.model,
                 contents=prompt,
                 config=types.GenerateContentConfig(

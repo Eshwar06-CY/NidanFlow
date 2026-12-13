@@ -26,7 +26,9 @@ import {
 
 const SPEECH_LANG_MAP = {
   kn: 'kn-IN',
+  'kn-IN': 'kn-IN',
   hi: 'hi-IN',
+  'hi-IN': 'hi-IN',
   auto: 'kn-IN',
 };
 
@@ -108,11 +110,15 @@ export function AudioPlayer({
       return null;
     }
 
+    const summaryLang = consultation.patientSummary.language || 'kn';
+    if (summaryLang === 'en' || summaryLang === 'en-IN') {
+      return null;
+    }
+
     const textToSpeak =
       consultation.patientSummary.localizedText ||
       consultation.patientSummary.englishText;
-    const langCode =
-      SPEECH_LANG_MAP[consultation.patientSummary.language] || 'kn-IN';
+    const langCode = SPEECH_LANG_MAP[summaryLang] || 'kn-IN';
 
     const result = await synthesizePatientAudio({
       consultationId: consultation.id,

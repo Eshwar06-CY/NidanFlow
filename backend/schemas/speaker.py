@@ -39,6 +39,11 @@ class SpeakerMappingEntry(BaseModel):
     assigned_role: SpeakerRole = SpeakerRole.UNKNOWN
 
 
+class SegmentRoleOverride(BaseModel):
+    segment_id: str = Field(..., min_length=1)
+    assigned_role: SpeakerRole = SpeakerRole.UNKNOWN
+
+
 class RoleAttributedSegment(BaseModel):
     """Derived transcript segment with clinician-confirmed speaker role."""
 
@@ -56,6 +61,7 @@ class SpeakerRoleMappingRequest(BaseModel):
     consent_token: str = Field(..., min_length=1)
     mappings: list[SpeakerMappingEntry] = Field(default_factory=list)
     segments: list[dict] = Field(default_factory=list)
+    segment_overrides: list[SegmentRoleOverride] = Field(default_factory=list)
 
 
 class SpeakerRoleMappingResponse(BaseModel):

@@ -11,6 +11,12 @@ class ValidationStatus(str, Enum):
     MISSING = "MISSING"
 
 
+class PrescriptionIntent(str, Enum):
+    NOT_YET_DOCUMENTED = "NOT_YET_DOCUMENTED"
+    NO_MEDICATION_PRESCRIBED = "NO_MEDICATION_PRESCRIBED"
+    PRESCRIBED = "PRESCRIBED"
+
+
 class AttributedVitalReading(BaseModel):
     bp: Optional[str] = None
     pulse: Optional[str] = None

@@ -1,10 +1,21 @@
-import { AlertTriangle, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Clock, Plus, ShieldAlert, Trash2 } from 'lucide-react';
 
-export function PrescriptionTable({ rows, onChange }) {
+export function PrescriptionTable({
+  rows,
+  onChange,
+  prescriptionIntent,
+  hasUnassignedStatements = false,
+  isApproved = false,
+}) {
   const handleCellChange = (rowId, field, value) => {
     const updated = rows.map((row) => {
       if (row.id !== rowId) return row;
-      const nextRow = { ...row, [field]: value };
+      const nextRow = {
+        ...row,
+        [field]: value,
+        entrySource:
+          row.entrySource === 'CLINICIAN_ENTERED' ? 'CLINICIAN_ENTERED' : 'CLINICIAN_EDITED',
+      };
       const allFilled =
         nextRow.medicine.trim() &&
         nextRow.dosage.trim() &&
@@ -28,6 +39,8 @@ export function PrescriptionTable({ rows, onChange }) {
         frequency: '',
         duration: '',
         uncertain: false,
+        entrySource: 'CLINICIAN_ENTERED',
+        provenance: null,
       },
     ]);
   };
@@ -36,12 +49,56 @@ export function PrescriptionTable({ rows, onChange }) {
     onChange(rows.filter((row) => row.id !== rowId));
   };
 
+  const getStatusPill = () => {
+    if (rows.length > 0) {
+      if (isApproved) {
+        return (
+          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+            <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+            Approved Prescription
+          </span>
+        );
+      }
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-[#0F766E]">
+          <Clock className="h-3 w-3" aria-hidden="true" />
+          Doctor-Confirmed • Awaiting Review
+        </span>
+      );
+    }
+    if (hasUnassignedStatements) {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-[#D97706]">
+          <ShieldAlert className="h-3 w-3" aria-hidden="true" />
+          Awaiting Speaker Verification
+        </span>
+      );
+    }
+    if (prescriptionIntent === 'NO_MEDICATION_PRESCRIBED') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+          <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+          Explicit No-Medication Decision
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600">
+        <Clock className="h-3 w-3" aria-hidden="true" />
+        No Decision Documented
+      </span>
+    );
+  };
+
   return (
     <div>
-      <div className="mb-2 flex items-center justify-between">
-        <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-          Prescription
-        </span>
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+            Prescription
+          </span>
+          {getStatusPill()}
+        </div>
         <button
           type="button"
           onClick={handleAddRow}
@@ -53,9 +110,26 @@ export function PrescriptionTable({ rows, onChange }) {
       </div>
 
       {rows.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-5 text-center text-sm text-slate-500">
-          No medication prescribed or extracted
-        </div>
+        hasUnassignedStatements ? (
+          <div className="rounded-xl border border-amber-300 bg-amber-50/70 px-4 py-4 text-left text-sm">
+            <p className="font-semibold text-[#D97706]">
+              Prescription awaiting speaker verification
+            </p>
+            <p className="mt-1 text-xs text-slate-700">
+              Possible medication or treatment instructions were detected from an UNKNOWN speaker.
+              Reassign speaker roles or review the unassigned clinical statements below before
+              adding active prescriptions.
+            </p>
+          </div>
+        ) : prescriptionIntent === 'NO_MEDICATION_PRESCRIBED' ? (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-4 py-4 text-center text-sm text-emerald-800">
+            No medication prescribed (explicit clinician decision)
+          </div>
+        ) : (
+          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-5 text-center text-sm text-slate-500">
+            No prescription decision documented yet
+          </div>
+        )
       ) : (
         <div className="overflow-x-auto rounded-xl border border-slate-200">
         <table className="w-full min-w-[540px] border-collapse text-left text-sm">
@@ -88,13 +162,24 @@ export function PrescriptionTable({ rows, onChange }) {
                       placeholder="Medicine name"
                       className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none"
                     />
-                    {row.provenance?.source_role && (
-                      <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-medium text-[#0F766E]">
-                        {row.provenance.source_role}
-                        {row.provenance.source_segment_ids?.length > 0
-                          ? ` • ${row.provenance.source_segment_ids.join(', ')}`
-                          : ''}
+                    {row.entrySource === 'CLINICIAN_ENTERED' ? (
+                      <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700">
+                        Clinician-Entered
                       </span>
+                    ) : row.entrySource === 'CLINICIAN_EDITED' ? (
+                      <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-medium text-[#0F766E]">
+                        Clinician-Edited
+                        {row.provenance?.source_role ? ` • ${row.provenance.source_role}` : ''}
+                      </span>
+                    ) : (
+                      row.provenance?.source_role && (
+                        <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-medium text-[#0F766E]">
+                          AI-Extracted • {row.provenance.source_role}
+                          {row.provenance.source_segment_ids?.length > 0
+                            ? ` • ${row.provenance.source_segment_ids.join(', ')}`
+                            : ''}
+                        </span>
+                      )
                     )}
                   </td>
                   <td className="px-2 py-2">

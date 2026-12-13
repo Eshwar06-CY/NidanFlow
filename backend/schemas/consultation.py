@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from schemas.prescription import (
     ExtractedPrescriptionItem,
+    PrescriptionIntent,
     ValidatedPrescriptionItem,
     ValidationStatus,
     VitalsDetected,
@@ -39,6 +40,9 @@ class GeminiClinicalExtraction(BaseModel):
     vitals_detected: VitalsDetected = Field(default_factory=VitalsDetected)
     clinical_assessment: Optional[str] = None
     prescription: list[ExtractedPrescriptionItem] = Field(default_factory=list)
+    prescription_intent: PrescriptionIntent = Field(default=PrescriptionIntent.NOT_YET_DOCUMENTED)
+    no_medication_decision_evidence: Optional[str] = None
+    no_medication_decision_provenance: Optional[ClinicalProvenance] = None
     patient_advice: Optional[str] = None
     patient_summary_kn: Optional[str] = None
     patient_summary_hi: Optional[str] = None
@@ -96,6 +100,9 @@ class ConsultationProcessResponse(BaseModel):
     field_provenance: dict[str, ClinicalProvenance] = Field(default_factory=dict)
     role_attributed_segments: list[RoleAttributedSegment] = Field(default_factory=list)
     speaker_mapping_confirmed: bool = False
+    has_doctor_speech: bool = False
+    prescription_intent: PrescriptionIntent = Field(default=PrescriptionIntent.NOT_YET_DOCUMENTED)
+    no_medication_prescribed: bool = False
 
 
 class ConsentRecordRequest(BaseModel):
@@ -127,6 +134,7 @@ class ConsultationExtractRequest(BaseModel):
     consent_token: str = Field(..., min_length=1)
     transcript: str = Field(..., min_length=1)
     detected_language: str = Field(default="en-IN")
+    language_preference: str = Field(default="auto")
     role_attributed_segments: list[RoleAttributedSegment] = Field(default_factory=list)
     speaker_mappings: list[SpeakerMappingEntry] = Field(default_factory=list)
 
@@ -136,6 +144,7 @@ class ConsultationApproveRequest(BaseModel):
     patient_summary: PatientSummaryOut
     prescription: list[ApprovalPrescriptionItem] = Field(default_factory=list)
     speaker_mappings: list[SpeakerMappingEntry] = Field(default_factory=list)
+    unassigned_clinical_flags: list[str] = Field(default_factory=list)
     doctor_confirmed: bool = False
 
 

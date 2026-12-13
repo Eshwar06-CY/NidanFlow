@@ -6,6 +6,12 @@ export const CONSULTATION_LANGUAGES = [
     description: 'Automatically detect spoken clinical language',
   },
   {
+    id: 'en',
+    label: 'English',
+    nativeLabel: 'English',
+    description: 'English consultation',
+  },
+  {
     id: 'kn',
     label: 'Kannada',
     nativeLabel: 'ಕನ್ನಡ',
@@ -21,5 +27,11 @@ export const CONSULTATION_LANGUAGES = [
 
 export function getLanguageLabel(langId) {
   const found = CONSULTATION_LANGUAGES.find((item) => item.id === langId);
-  return found ? `${found.label} (${found.nativeLabel})` : 'Auto';
+  if (found) {
+    // For English, don't duplicate the label (English (English) looks odd)
+    return found.label === found.nativeLabel
+      ? found.label
+      : `${found.label} (${found.nativeLabel})`;
+  }
+  return 'Auto';
 }

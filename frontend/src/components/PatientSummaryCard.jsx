@@ -6,12 +6,15 @@ import { getLanguageLabel } from '../data/languages';
 export function PatientSummaryCard({
   patientSummary,
   onUpdateSummary,
-  unresolvedIssues,
+  verificationState,
+  unresolvedIssues = [],
   noiseWarning,
   isApproved,
   onApprove,
 }) {
-  const canApprove = unresolvedIssues.length === 0;
+  const canApprove = verificationState
+    ? verificationState.canApprove
+    : unresolvedIssues.length === 0;
 
   return (
     <section
@@ -41,6 +44,7 @@ export function PatientSummaryCard({
         </div>
 
         <ConfidenceIndicator
+          verificationState={verificationState}
           unresolvedIssues={unresolvedIssues}
           noiseWarning={noiseWarning}
         />
@@ -56,6 +60,7 @@ export function PatientSummaryCard({
             id="patient-localized-summary"
             rows={4}
             value={patientSummary.localizedText}
+            placeholder={`Enter patient-friendly explanation in ${getLanguageLabel(patientSummary.language)}...`}
             onChange={(e) =>
               onUpdateSummary({ ...patientSummary, localizedText: e.target.value })
             }
@@ -74,6 +79,7 @@ export function PatientSummaryCard({
             id="patient-english-summary"
             rows={3}
             value={patientSummary.englishText}
+            placeholder="Enter English reference summary..."
             onChange={(e) =>
               onUpdateSummary({ ...patientSummary, englishText: e.target.value })
             }
@@ -87,6 +93,7 @@ export function PatientSummaryCard({
           canApprove={canApprove}
           isApproved={isApproved}
           onApprove={onApprove}
+          isAwaitingClinician={verificationState?.isAwaitingClinician ?? false}
         />
       </div>
     </section>

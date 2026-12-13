@@ -5,6 +5,7 @@ from typing import Optional
 from schemas.consultation import GeminiClinicalExtraction
 from schemas.prescription import (
     ExtractedPrescriptionItem,
+    PrescriptionIntent,
     ValidatedPrescriptionItem,
     ValidationStatus,
     VitalsDetected,
@@ -41,6 +42,7 @@ class DeterministicValidationResult:
     low_confidence_fields: list[str]
     missing_fields: list[str]
     clarification_required: bool
+    prescription_intent: PrescriptionIntent = PrescriptionIntent.NOT_YET_DOCUMENTED
     historical_medications: list[str] = field(default_factory=list)
     caregiver_context: list[str] = field(default_factory=list)
     unassigned_clinical_flags: list[str] = field(default_factory=list)
@@ -163,6 +165,53 @@ class ClinicalValidationEngine:
         return item.source_role
 
     @classmethod
+    def _resolve_prescription_intent(
+        cls,
+        extraction: GeminiClinicalExtraction,
+        validated_rx: list[ValidatedPrescriptionItem],
+        seg_by_id: dict[str, RoleAttributedSegment],
+        enforce_speaker_roles: bool,
+    ) -> PrescriptionIntent:
+        """Deterministically classify prescription intent using only doctor-attributed evidence."""
+        if validated_rx:
+            return PrescriptionIntent.PRESCRIBED
+
+        if enforce_speaker_roles:
+            has_doctor_speech = any(
+                seg.assigned_role == SpeakerRole.DOCTOR for seg in seg_by_id.values()
+            )
+            if not has_doctor_speech:
+                return PrescriptionIntent.NOT_YET_DOCUMENTED
+
+        if extraction.prescription_intent != PrescriptionIntent.NO_MEDICATION_PRESCRIBED:
+            return PrescriptionIntent.NOT_YET_DOCUMENTED
+
+        prov = extraction.no_medication_decision_provenance
+        evidence = (
+            extraction.no_medication_decision_evidence
+            or (prov.excerpt if prov else None)
+            or ""
+        ).strip()
+        if not evidence or prov is None:
+            return PrescriptionIntent.NOT_YET_DOCUMENTED
+
+        if enforce_speaker_roles:
+            if prov.source_segment_ids:
+                cited_roles = {
+                    seg_by_id[sid].assigned_role
+                    for sid in prov.source_segment_ids
+                    if sid in seg_by_id
+                }
+                if SpeakerRole.DOCTOR not in cited_roles:
+                    return PrescriptionIntent.NOT_YET_DOCUMENTED
+            elif prov.source_role != SpeakerRole.DOCTOR:
+                return PrescriptionIntent.NOT_YET_DOCUMENTED
+        elif prov.source_role != SpeakerRole.DOCTOR:
+            return PrescriptionIntent.NOT_YET_DOCUMENTED
+
+        return PrescriptionIntent.NO_MEDICATION_PRESCRIBED
+
+    @classmethod
     def validate(
         cls,
         extraction: GeminiClinicalExtraction,
@@ -179,8 +228,30 @@ class ClinicalValidationEngine:
         }
         enforce_speaker_roles = bool(role_attributed_segments)
 
-        # Ensure primary vitals reflect doctor-measured vitals if separated
-        if extraction.vitals_detected.doctor_measured:
+        # Ensure primary vitals reflect ONLY doctor-measured vitals when speaker roles are enforced.
+        # Patient-reported, caregiver-reported, and unknown-source vitals must never populate
+        # primary doctor-measured vital fields without independent clinician confirmation.
+        if enforce_speaker_roles:
+            doc_bp = next(
+                (v.bp for v in reversed(extraction.vitals_detected.doctor_measured) if v.bp),
+                None,
+            )
+            doc_pulse = next(
+                (v.pulse for v in reversed(extraction.vitals_detected.doctor_measured) if v.pulse),
+                None,
+            )
+            doc_temp = next(
+                (
+                    v.temperature
+                    for v in reversed(extraction.vitals_detected.doctor_measured)
+                    if v.temperature
+                ),
+                None,
+            )
+            extraction.vitals_detected.bp = doc_bp
+            extraction.vitals_detected.pulse = doc_pulse
+            extraction.vitals_detected.temperature = doc_temp
+        elif extraction.vitals_detected.doctor_measured:
             doc_v = extraction.vitals_detected.doctor_measured[-1]
             if doc_v.bp and not extraction.vitals_detected.bp:
                 extraction.vitals_detected.bp = doc_v.bp
@@ -194,6 +265,15 @@ class ClinicalValidationEngine:
             unassigned_flags.append(
                 "Vital measurement from UNKNOWN speaker requires clinician verification."
             )
+
+        if enforce_speaker_roles and any(
+            s.assigned_role == SpeakerRole.UNKNOWN for s in seg_by_id.values()
+        ):
+            if not unassigned_flags:
+                unassigned_flags.append(
+                    "Speaker attribution unresolved: one or more transcript segments are assigned to UNKNOWN and require clinician verification."
+                )
+            low_confidence_fields.append("speaker_attribution")
 
         validated_rx: list[ValidatedPrescriptionItem] = []
         rx_idx = 0
@@ -253,6 +333,12 @@ class ClinicalValidationEngine:
             overall_status = ValidationStatus.VERIFIED
 
         clarification_required = overall_status != ValidationStatus.VERIFIED
+        prescription_intent = cls._resolve_prescription_intent(
+            extraction=extraction,
+            validated_rx=validated_rx,
+            seg_by_id=seg_by_id,
+            enforce_speaker_roles=enforce_speaker_roles,
+        )
 
         return DeterministicValidationResult(
             prescription=validated_rx,
@@ -260,6 +346,7 @@ class ClinicalValidationEngine:
             low_confidence_fields=low_confidence_fields,
             missing_fields=missing_fields,
             clarification_required=clarification_required,
+            prescription_intent=prescription_intent,
             historical_medications=historical_medications,
             caregiver_context=caregiver_context,
             unassigned_clinical_flags=unassigned_flags,

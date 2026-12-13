@@ -70,9 +70,16 @@ export function ClinicalNoteCard({
       <div className="mt-5 space-y-5">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div className="sm:col-span-2">
-            <label htmlFor="chief-complaint" className="block text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Chief Complaint
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="chief-complaint" className="block text-xs font-semibold uppercase tracking-wider text-slate-500">
+                Chief Complaint
+              </label>
+              {clinicalContext.fieldProvenance?.chief_complaint?.source_role && (
+                <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                  {clinicalContext.fieldProvenance.chief_complaint.source_role}
+                </span>
+              )}
+            </div>
             <input
               id="chief-complaint"
               type="text"
@@ -104,9 +111,16 @@ export function ClinicalNoteCard({
         />
 
         <div>
-          <label htmlFor="clinical-assessment" className="block text-xs font-semibold uppercase tracking-wider text-slate-500">
-            Clinical Assessment
-          </label>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="clinical-assessment" className="block text-xs font-semibold uppercase tracking-wider text-slate-500">
+              Clinical Assessment
+            </label>
+            {clinicalContext.fieldProvenance?.clinical_assessment?.source_role && (
+              <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                {clinicalContext.fieldProvenance.clinical_assessment.source_role}
+              </span>
+            )}
+          </div>
           <textarea
             id="clinical-assessment"
             rows={2}
@@ -120,6 +134,9 @@ export function ClinicalNoteCard({
         <PrescriptionTable
           rows={clinicalNote.prescription}
           onChange={(updatedRows) => handleFieldChange('prescription', updatedRows)}
+          prescriptionIntent={clinicalContext.prescriptionIntent}
+          hasUnassignedStatements={Boolean(clinicalContext.unassignedClinicalFlags?.length)}
+          isApproved={Boolean(clinicalContext.isApproved)}
         />
 
         {(clinicalNote.followUpInstructions !== undefined ||
@@ -163,9 +180,35 @@ export function ClinicalNoteCard({
         )}
 
         {(clinicalContext.historicalMedications?.length > 0 ||
+          clinicalContext.allergies?.length > 0 ||
+          clinicalContext.medicalHistory?.length > 0 ||
           clinicalContext.caregiverContext?.length > 0 ||
           clinicalContext.unassignedClinicalFlags?.length > 0) && (
           <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs">
+            {clinicalContext.allergies?.length > 0 && (
+              <div>
+                <span className="font-semibold uppercase tracking-wider text-rose-700">
+                  Reported Allergies
+                </span>
+                <ul className="mt-1 list-disc space-y-0.5 pl-4 text-slate-700">
+                  {clinicalContext.allergies.map((a, idx) => (
+                    <li key={idx}>{a}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {clinicalContext.medicalHistory?.length > 0 && (
+              <div>
+                <span className="font-semibold uppercase tracking-wider text-slate-700">
+                  Patient-Reported Medical History
+                </span>
+                <ul className="mt-1 list-disc space-y-0.5 pl-4 text-slate-700">
+                  {clinicalContext.medicalHistory.map((h, idx) => (
+                    <li key={idx}>{h}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {clinicalContext.historicalMedications?.length > 0 && (
               <div>
                 <span className="font-semibold uppercase tracking-wider text-sky-800">

@@ -1,4 +1,20 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: nidanflow-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nidanflow}
+      POSTGRES_USER: ${POSTGRES_USER:-nidanflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_only_change_me}
+    volumes:
+      - nidanflow_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nidanflow} -d ${POSTGRES_DB:-nidanflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   backend:
     build:
       context: ./backend
@@ -11,6 +27,9 @@ services:
       - APP_NAME=${APP_NAME:-NidanFlow}
       - APP_VERSION=${APP_VERSION:-0.1.0}
       - APP_ENV=${APP_ENV:-docker}
+      - DATABASE_URL=${DATABASE_URL:-postgresql+psycopg://nidanflow_app:local_dev_app_only_change_me@postgres:5432/nidanflow}
+      - DATABASE_POOL_SIZE=${DATABASE_POOL_SIZE:-5}
+      - DATABASE_MAX_OVERFLOW=${DATABASE_MAX_OVERFLOW:-10}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       - SARVAM_API_KEY=${SARVAM_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
@@ -20,7 +39,16 @@ services:
       - MAX_CONSULTATION_DURATION_SECONDS=${MAX_CONSULTATION_DURATION_SECONDS:-600}
       - MAX_BATCH_UPLOAD_BYTES=${MAX_BATCH_UPLOAD_BYTES:-52428800}
       - BATCH_JOB_POLL_TIMEOUT_SECONDS=${BATCH_JOB_POLL_TIMEOUT_SECONDS:-300}
-      - PROVIDER_TIMEOUT_SECONDS=${PROVIDER_TIMEOUT_SECONDS:-30.0}
+      - PROVIDER_TIMEOUT_SECONDS=${PROVIDER_TIMEOUT_SECONDS:-45.0}
+      - AUTH_JWT_SECRET=${AUTH_JWT_SECRET:-}
+      - AUTH_JWT_ALGORITHM=${AUTH_JWT_ALGORITHM:-HS256}
+      - AUTH_JWT_ISSUER=${AUTH_JWT_ISSUER:-nidanflow}
+      - AUTH_JWT_AUDIENCE=${AUTH_JWT_AUDIENCE:-nidanflow-api}
+      - AUTH_COOKIE_SECURE=${AUTH_COOKIE_SECURE:-false}
+      - AUTH_COOKIE_SAMESITE=${AUTH_COOKIE_SAMESITE:-lax}
+    depends_on:
+      postgres:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
       interval: 10s
@@ -45,3 +73,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+
+volumes:
+  nidanflow_postgres_data:

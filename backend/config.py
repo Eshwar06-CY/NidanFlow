@@ -16,9 +16,13 @@ class Settings:
     APP_VERSION: str = os.getenv("APP_VERSION", "0.1.0")
     APP_ENV: str = os.getenv("APP_ENV", os.getenv("ENVIRONMENT", "development"))
 
+    DATABASE_URL: str = os.getenv("DATABASE_URL", "").strip()
+    DATABASE_POOL_SIZE: int = int(os.getenv("DATABASE_POOL_SIZE", "5"))
+    DATABASE_MAX_OVERFLOW: int = int(os.getenv("DATABASE_MAX_OVERFLOW", "10"))
+
     SARVAM_API_KEY: str = os.getenv("SARVAM_API_KEY", "").strip()
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
-    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 
     # Short sync REST path limits (<= 30s, <= 10 MB)
     MAX_AUDIO_UPLOAD_BYTES: int = int(os.getenv("MAX_AUDIO_UPLOAD_BYTES", str(10 * 1024 * 1024)))
@@ -29,7 +33,22 @@ class Settings:
     MAX_BATCH_UPLOAD_BYTES: int = int(os.getenv("MAX_BATCH_UPLOAD_BYTES", str(50 * 1024 * 1024)))
     BATCH_JOB_POLL_TIMEOUT_SECONDS: int = int(os.getenv("BATCH_JOB_POLL_TIMEOUT_SECONDS", "300"))
 
-    PROVIDER_TIMEOUT_SECONDS: float = float(os.getenv("PROVIDER_TIMEOUT_SECONDS", "30.0"))
+    PROVIDER_TIMEOUT_SECONDS: float = float(os.getenv("PROVIDER_TIMEOUT_SECONDS", "45.0"))
+
+    # Authentication & Session Configuration (WP-03B)
+    AUTH_JWT_SECRET: str = os.getenv("AUTH_JWT_SECRET", "").strip()
+    AUTH_JWT_ALGORITHM: str = os.getenv("AUTH_JWT_ALGORITHM", "HS256").strip() or "HS256"
+    AUTH_JWT_ISSUER: str = os.getenv("AUTH_JWT_ISSUER", "nidanflow").strip() or "nidanflow"
+    AUTH_JWT_AUDIENCE: str = os.getenv("AUTH_JWT_AUDIENCE", "nidanflow-api").strip() or "nidanflow-api"
+    AUTH_ACCESS_TOKEN_TTL_SECONDS: int = int(os.getenv("AUTH_ACCESS_TOKEN_TTL_SECONDS", "900"))
+    AUTH_REFRESH_TOKEN_TTL_SECONDS: int = int(os.getenv("AUTH_REFRESH_TOKEN_TTL_SECONDS", "86400"))
+    AUTH_REMEMBER_ME_TTL_SECONDS: int = int(os.getenv("AUTH_REMEMBER_ME_TTL_SECONDS", "2592000"))
+    AUTH_RESET_TOKEN_TTL_SECONDS: int = int(os.getenv("AUTH_RESET_TOKEN_TTL_SECONDS", "900"))
+    CONSENT_TOKEN_TTL_SECONDS: int = max(
+        60, min(86400, int(os.getenv("CONSENT_TOKEN_TTL_SECONDS", "3600")))
+    )
+    AUTH_COOKIE_SECURE: bool = os.getenv("AUTH_COOKIE_SECURE", "false").strip().lower() in ("1", "true", "yes")
+    AUTH_COOKIE_SAMESITE: str = os.getenv("AUTH_COOKIE_SAMESITE", "lax").strip().lower() or "lax"
 
     @property
     def sarvam_configured(self) -> bool:

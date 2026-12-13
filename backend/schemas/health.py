@@ -7,6 +7,7 @@ class HealthResponse(BaseModel):
     status: str = Field(..., description="Current operational status of the backend service")
     application: str = Field(..., description="Application name")
     version: str = Field(..., description="Application semantic version")
+    database: str = Field(default="not_configured", description="Database connectivity state")
 
 
 class ProviderStatusResponse(BaseModel):

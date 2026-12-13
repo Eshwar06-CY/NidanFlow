@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft } from 'lucide-react';
+import { Link, useLocation } from 'react-router-dom';
+import { ArrowLeft, Info, Lock, ShieldCheck } from 'lucide-react';
 import { AppHeader } from '../components/AppHeader';
 import { ConsultationDashboard } from '../components/ConsultationDashboard';
+import { PatientRegistryPanel } from '../components/workspace/PatientRegistryPanel';
 import { RecordingPanel } from '../components/RecordingPanel';
 import { ClinicalNoteCard } from '../components/ClinicalNoteCard';
 import { PatientSummaryCard } from '../components/PatientSummaryCard';
@@ -9,21 +11,25 @@ import { AudioPlayer } from '../components/AudioPlayer';
 import { ConsentModal, CONSENT_VERSION } from '../components/ConsentModal';
 import { SpeakerMappingPanel } from '../components/SpeakerMappingPanel';
 import { VoiceCorrectionPanel } from '../components/VoiceCorrectionPanel';
-import { DEMO_SCENARIOS, createLiveConsultationDraft } from '../data/demoScenarios';
+import { useAuth } from '../context/AuthContext';
+import { DEMO_SCENARIOS } from '../data/demoScenarios';
 import { checkBackendHealth, fetchProviderStatus } from '../services/healthService';
 import {
-  approveConsultation,
-  extractClinicalNote,
-  getConsultationTranscriptionStatus,
-  recordConsultationConsent,
-  saveSpeakerRoleMapping,
-  submitConsultationTranscription,
-} from '../services/consultationService';
+  extractTenantClinicalRecord,
+  getTenantTranscriptionStatus,
+  recordTenantConsent,
+  saveTenantSpeakerMapping,
+  submitTenantTranscription,
+} from '../services/tenantClinicalService';
+import { getConsultationVerificationState } from '../utils/clinicalVerification';
 
 function cloneScenario(scenario, selectedLanguage) {
   return {
     ...scenario,
     processingMode: 'demo',
+    isDemo: true,
+    extractionStatus: 'COMPLETED',
+    validationStatus: 'VERIFIED',
     sourceEvidence: [],
     language:
       selectedLanguage && selectedLanguage !== 'auto'
@@ -89,6 +95,7 @@ function mapLiveResponseToConsultation(apiResult, currentDraft, sttOverride = nu
     duration: item.duration || '',
     uncertain: item.validation_status !== 'VERIFIED',
     provenance: item.provenance || null,
+    entrySource: 'AI_EXTRACTED',
   }));
 
   const transcript = sttOverride
@@ -107,6 +114,12 @@ function mapLiveResponseToConsultation(apiResult, currentDraft, sttOverride = nu
     ...currentDraft,
     id: apiResult.consultation_id || currentDraft.id,
     processingMode: apiResult.processing_mode || 'live',
+    extractionStatus: 'COMPLETED',
+    extractionError: null,
+    validationStatus: apiResult.validation_status || 'VERIFIED',
+    missingFields: apiResult.missing_fields || [],
+    lowConfidenceFields: apiResult.low_confidence_fields || [],
+    clarificationRequired: Boolean(apiResult.clarification_required),
     language: apiResult.patient_summary?.language || sttOverride?.detected_language || currentDraft.language,
     noiseWarning: apiResult.clarification_required
       ? 'One or more extracted fields require clinician verification before approval.'
@@ -114,9 +127,19 @@ function mapLiveResponseToConsultation(apiResult, currentDraft, sttOverride = nu
     hasDiarizedSpeakers: Boolean(sttOverride?.diarization_available),
     limitationNote: sttOverride?.limitation_note || '',
     speakerMappingConfirmed: Boolean(apiResult.speaker_mapping_confirmed),
+    hasDoctorSpeech: Boolean(apiResult.has_doctor_speech),
+    prescriptionIntent:
+      apiResult.prescription_intent ||
+      (apiResult.no_medication_prescribed ? 'NO_MEDICATION_PRESCRIBED' : 'NOT_YET_DOCUMENTED'),
+    noMedicationPrescribed:
+      apiResult.prescription_intent === 'NO_MEDICATION_PRESCRIBED' ||
+      Boolean(apiResult.no_medication_prescribed),
     historicalMedications: apiResult.historical_medications || [],
+    allergies: apiResult.allergies || [],
+    medicalHistory: apiResult.medical_history || [],
     caregiverContext: apiResult.caregiver_context || [],
     unassignedClinicalFlags: apiResult.unassigned_clinical_flags || [],
+    fieldProvenance: apiResult.field_provenance || {},
     transcript,
     sourceEvidence: apiResult.source_evidence || [],
     clinicalNote: {
@@ -167,6 +190,14 @@ function getUnresolvedIssues(consultation) {
 }
 
 export function DashboardPage() {
+  const location = useLocation();
+  const { user, memberships, activeClinicId, activeRole, isAuthenticated, isRestoring } = useAuth();
+  const clinicId = activeClinicId || '';
+  const activeMembership = memberships.find((m) => m.clinic_id === clinicId);
+  const clinicName = activeMembership?.clinic_name || location.state?.clinicName || '';
+
+  const [workspaceMode, setWorkspaceMode] = useState(isAuthenticated && clinicId ? 'LIVE' : 'DEMO');
+  const [selectedPatient, setSelectedPatient] = useState(null);
   const [consultationState, setConsultationState] = useState('IDLE');
   const [selectedLanguage, setSelectedLanguage] = useState('auto');
   const [activeConsultation, setActiveConsultation] = useState(null);
@@ -206,77 +237,237 @@ export function DashboardPage() {
     };
   }, []);
 
+  const verificationState = useMemo(
+    () =>
+      getConsultationVerificationState({
+        consultation: activeConsultation,
+        processingError,
+      }),
+    [activeConsultation, processingError]
+  );
+
   const unresolvedIssues = useMemo(
-    () => getUnresolvedIssues(activeConsultation),
-    [activeConsultation]
+    () => verificationState.issues || [],
+    [verificationState]
   );
 
   const handleStartLiveConsultation = () => {
-    const draft = createLiveConsultationDraft(selectedLanguage);
+    setWorkspaceMode('LIVE');
+    setConsultationState('IDLE');
+    setDashboardNotice('');
+  };
+
+  const handleConsultationCreated = (serverConsultation, patient) => {
+    const draft = {
+      id: serverConsultation.id,
+      patientId: patient.patient_id,
+      patientName: patient.full_name,
+      clinicPatientNumber: patient.clinic_patient_number,
+      clinicId: serverConsultation.clinic_id,
+      title: `${patient.full_name} (${patient.clinic_patient_number})`,
+      isLive: true,
+      isDemo: false,
+      processingMode: 'live',
+      extractionStatus: 'NOT_ASSESSED',
+      validationStatus: 'NOT_ASSESSED',
+      language: patient.preferred_language || selectedLanguage || 'auto',
+      hasDiarizedSpeakers: false,
+      speakerMappingConfirmed: false,
+      speakerMappings: [],
+      roleAttributedSegments: [],
+      rawSttResult: null,
+      transcript: [],
+      sourceEvidence: [],
+      historicalMedications: [],
+      allergies: [],
+      medicalHistory: [],
+      caregiverContext: [],
+      unassignedClinicalFlags: [],
+      fieldProvenance: {},
+      clinicalNote: {
+        chiefComplaint: '',
+        symptomDuration: '',
+        vitals: {
+          bp: '',
+          pulse: '',
+          temperature: '',
+          doctorMeasured: [],
+          patientReported: [],
+          caregiverReported: [],
+          unknownSource: [],
+        },
+        assessment: '',
+        prescription: [],
+      },
+      patientSummary: {
+        language: patient.preferred_language || selectedLanguage || 'auto',
+        localizedText: '',
+        englishText: '',
+      },
+    };
+    setSelectedLanguage(patient.preferred_language || 'auto');
     setPendingConsentDraft(draft);
     setConsentError('');
     setDashboardNotice('');
   };
 
+  const handleConsultationRecovered = (bundle) => {
+    const cons = bundle?.consultation;
+    if (!cons?.id) return;
+    const pat = bundle.patient;
+    const segs = bundle.transcript_segments || [];
+    const maps = bundle.speaker_mappings || [];
+    const latestVer = bundle.latest_clinical_record_version;
+    const rxItems = bundle.prescription_items || [];
+
+    const recovered = {
+      id: cons.id,
+      patientId: cons.patient_id,
+      patientName: pat?.full_name || 'Recovered Patient',
+      clinicPatientNumber: pat?.clinic_patient_number || '',
+      clinicId: cons.clinic_id,
+      title: pat ? `${pat.full_name} (${pat.clinic_patient_number})` : `Consultation ${cons.id.slice(0, 8)}`,
+      isLive: true,
+      isDemo: false,
+      processingMode: 'live',
+      extractionStatus: latestVer ? 'COMPLETED' : 'NOT_ASSESSED',
+      validationStatus: latestVer ? 'NEEDS_REVIEW' : 'NOT_ASSESSED',
+      language: latestVer?.detected_language || pat?.preferred_language || 'auto',
+      hasDiarizedSpeakers: segs.length > 0,
+      speakerMappingConfirmed: Boolean(maps.length > 0),
+      speakerMappings: maps.map((m) => ({
+        speaker_id: m.speaker_id,
+        assigned_role: m.assigned_role,
+      })),
+      transcript: segs.map((s) => ({
+        id: s.segment_reference,
+        time:
+          s.start_time != null || s.end_time != null
+            ? `${formatSegmentTimestamp(s.start_time)} - ${formatSegmentTimestamp(s.end_time)}`
+            : '00:00',
+        speaker: s.speaker_id,
+        text: s.transcript_text,
+      })),
+      rawSttResult: segs.length
+        ? {
+            transcript: segs.map((s) => s.transcript_text).join('\n'),
+            detected_language: latestVer?.detected_language || pat?.preferred_language || 'auto',
+            diarization_available: true,
+            segments: segs.map((s) => ({
+              segment_id: s.segment_reference,
+              speaker_id: s.speaker_id,
+              start_time: s.start_time,
+              end_time: s.end_time,
+              text: s.transcript_text,
+            })),
+          }
+        : null,
+      clinicalRecordVersionId: latestVer?.id || null,
+      versionNumber: latestVer?.version_number || null,
+      prescriptionIntent: latestVer?.prescription_intent || 'NOT_YET_DOCUMENTED',
+      historicalMedications: latestVer?.historical_medications || [],
+      allergies: latestVer?.allergies || [],
+      medicalHistory: latestVer?.medical_history || [],
+      caregiverContext: latestVer?.caregiver_context || [],
+      unassignedClinicalFlags: latestVer?.unassigned_clinical_flags || [],
+      clinicalNote: {
+        chiefComplaint: latestVer?.chief_complaint || '',
+        symptomDuration: latestVer?.symptom_duration || '',
+        vitals: {
+          bp: latestVer?.vitals?.bp || '',
+          pulse: latestVer?.vitals?.pulse || '',
+          temperature: latestVer?.vitals?.temperature || '',
+          doctorMeasured: latestVer?.vitals?.doctor_measured || [],
+          patientReported: latestVer?.patient_reported_vitals?.readings || [],
+          caregiverReported: latestVer?.vitals?.caregiver_reported || [],
+          unknownSource: latestVer?.vitals?.unknown_source || [],
+        },
+        assessment: latestVer?.clinical_assessment || '',
+        prescription: rxItems.map((rx) => ({
+          id: rx.id,
+          medicine: rx.medicine_name,
+          dosage: rx.dosage || '',
+          frequency: rx.frequency || '',
+          duration: rx.duration || '',
+          uncertain: Boolean(rx.uncertain),
+          entrySource: rx.source_type || 'AI_EXTRACTED',
+        })),
+      },
+      patientSummary: {
+        language: latestVer?.patient_summary?.language || pat?.preferred_language || 'en',
+        localizedText: latestVer?.patient_summary?.localized_text || '',
+        englishText: latestVer?.patient_summary?.english_text || '',
+      },
+      consent: {
+        recordingConsented: bundle.latest_consent?.decision === 'GRANTED',
+        consentVersion: bundle.latest_consent?.consent_version || CONSENT_VERSION,
+        recordedAt: bundle.latest_consent?.captured_at || '',
+        consentToken: '',
+      },
+    };
+    setActiveConsultation(recovered);
+    setIsApproved(Boolean(bundle.active_approval));
+    setDashboardNotice(
+      'Consultation loaded from PostgreSQL. Capture fresh recording consent if you need to transcribe or re-extract.'
+    );
+    const targetStage = latestVer ? 'REVIEW' : segs.length ? 'SPEAKER_MAPPING' : 'IDLE';
+    setLastActiveStage(targetStage);
+    setConsultationState(targetStage);
+  };
+
   const handleAcceptConsent = async ({ caregiverSharingAccepted }) => {
     if (!pendingConsentDraft) return;
+    if (!isAuthenticated || !clinicId) {
+      setConsentError('Authenticated clinic session required before recording consent.');
+      return;
+    }
     setIsRecordingConsent(true);
     setConsentError('');
 
-    let consentRecord = {
-      recordingConsented: true,
-      caregiverSharingConsented: Boolean(caregiverSharingAccepted),
-      consentVersion: CONSENT_VERSION,
-      recordedAt: new Date().toISOString(),
-      consentToken: '',
-    };
+    try {
+      const res = await recordTenantConsent({
+        clinicId,
+        consultationId: pendingConsentDraft.id,
+        decision: 'GRANTED',
+        consentVersion: CONSENT_VERSION,
+      });
+      const consentRecord = {
+        recordingConsented: res.decision === 'GRANTED',
+        caregiverSharingConsented: Boolean(caregiverSharingAccepted),
+        consentVersion: res.consent_version,
+        recordedAt: res.captured_at,
+        expiresAt: res.expires_at,
+        consentToken: res.consent_token || '',
+      };
 
-    if (apiHealth?.status === 'ok') {
-      try {
-        const res = await recordConsultationConsent({
-          consultationId: pendingConsentDraft.id,
-          recordingAccepted: true,
-          caregiverSharingAccepted,
-          consentVersion: CONSENT_VERSION,
-        });
-        consentRecord = {
-          recordingConsented: res.recording_consented,
-          caregiverSharingConsented: res.caregiver_sharing_consented,
-          consentVersion: res.consent_version,
-          recordedAt: res.recorded_at,
-          consentToken: res.consent_token,
-        };
-      } catch (err) {
-        setConsentError(err.message);
-        setIsRecordingConsent(false);
-        return;
-      }
+      setActiveConsultation({
+        ...pendingConsentDraft,
+        consent: consentRecord,
+      });
+      setPendingConsentDraft(null);
+      setIsApproved(false);
+      setProcessingError('');
+      setLastActiveStage('LISTENING');
+      setConsultationState('LISTENING');
+    } catch (err) {
+      setConsentError(err.message);
+    } finally {
+      setIsRecordingConsent(false);
     }
-
-    setActiveConsultation({
-      ...pendingConsentDraft,
-      consent: consentRecord,
-    });
-    setPendingConsentDraft(null);
-    setIsRecordingConsent(false);
-    setIsApproved(false);
-    setProcessingError('');
-    setLastActiveStage('LISTENING');
-    setConsultationState('LISTENING');
   };
 
   const handleDeclineConsent = async () => {
     if (!pendingConsentDraft) return;
-    if (apiHealth?.status === 'ok') {
+    if (isAuthenticated && clinicId) {
       try {
-        await recordConsultationConsent({
+        await recordTenantConsent({
+          clinicId,
           consultationId: pendingConsentDraft.id,
-          recordingAccepted: false,
-          caregiverSharingAccepted: false,
+          decision: 'DECLINED',
           consentVersion: CONSENT_VERSION,
         });
       } catch {
-        // Non-fatal if backend decline logging fails; still block mic
+        // Non-fatal if decline logging fails; microphone remains blocked.
       }
     }
     setPendingConsentDraft(null);
@@ -315,12 +506,14 @@ export function DashboardPage() {
       setProcessingError('');
       setProcessingStatusText('Uploading audio for transcription...');
       try {
-        const submitResp = await submitConsultationTranscription({
-          audioBlob,
-          language: selectedLanguage,
-          durationSeconds,
+        const submitResp = await submitTenantTranscription({
+          clinicId,
           consultationId: activeConsultation.id,
           consentToken: activeConsultation.consent?.consentToken,
+          audioBlob,
+          mimeType: audioBlob.type || 'audio/webm',
+          language: selectedLanguage,
+          durationSeconds,
         });
 
         let sttResult = submitResp.result;
@@ -329,18 +522,30 @@ export function DashboardPage() {
           const maxAttempts = 120;
           for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
             await new Promise((resolve) => setTimeout(resolve, 2500));
-            const statusResp = await getConsultationTranscriptionStatus({
-              jobId: submitResp.job_id,
+            const statusResp = await getTenantTranscriptionStatus({
+              clinicId,
               consultationId: activeConsultation.id,
+              jobId: submitResp.job_id,
               consentToken: activeConsultation.consent?.consentToken,
             });
-            if (statusResp.status === 'completed' && statusResp.result) {
-              sttResult = statusResp.result;
+            if (statusResp.status === 'completed' && Array.isArray(statusResp.segments)) {
+              sttResult = {
+                transcript: statusResp.segments.map((s) => s.transcript_text).join('\n'),
+                detected_language: statusResp.segments[0]?.language || selectedLanguage,
+                diarization_available: statusResp.segments.length > 0,
+                segments: statusResp.segments.map((s) => ({
+                  segment_id: s.segment_reference,
+                  speaker_id: s.speaker_id,
+                  start_time: s.start_time,
+                  end_time: s.end_time,
+                  text: s.transcript_text,
+                })),
+              };
               break;
             }
             if (statusResp.status === 'failed') {
               throw new Error(
-                statusResp.error_message || statusResp.error || 'Batch transcription failed.'
+                statusResp.error_message || 'Batch transcription failed.'
               );
             }
           }
@@ -369,12 +574,20 @@ export function DashboardPage() {
         }
 
         if (providerStatus?.gemini_configured && sttResult?.transcript) {
+          setActiveConsultation((prev) => ({
+            ...prev,
+            processingMode: 'live',
+            language: sttResult.detected_language || prev.language,
+            rawSttResult: sttResult,
+            transcript: mapTranscriptionSegments(sttResult),
+          }));
           setProcessingStatusText('Extracting structured clinical note...');
           const extractResp = await extractClinicalNote({
             consultationId: activeConsultation.id,
             consentToken: activeConsultation.consent?.consentToken,
             transcript: sttResult.transcript,
             detectedLanguage: sttResult.detected_language,
+            languagePreference: selectedLanguage,
           });
           setActiveConsultation((prev) =>
             mapLiveResponseToConsultation(extractResp, prev, sttResult)
@@ -387,6 +600,10 @@ export function DashboardPage() {
             hasDiarizedSpeakers: Boolean(sttResult?.diarization_available),
             limitationNote: sttResult?.limitation_note || '',
             transcript: mapTranscriptionSegments(sttResult),
+            extractionStatus: !providerStatus?.gemini_configured ? 'FAILED' : 'NOT_ASSESSED',
+            extractionError: !providerStatus?.gemini_configured
+              ? 'Gemini extraction is not configured.'
+              : null,
           }));
           if (!providerStatus?.gemini_configured) {
             setProcessingError(
@@ -397,6 +614,15 @@ export function DashboardPage() {
       } catch (err) {
         setProcessingError(
           `${err.message} You can still complete or edit the clinical note manually in Review.`
+        );
+        setActiveConsultation((prev) =>
+          prev
+            ? {
+                ...prev,
+                extractionStatus: 'FAILED',
+                extractionError: err.message,
+              }
+            : prev
         );
       } finally {
         setIsProcessing(false);
@@ -414,33 +640,80 @@ export function DashboardPage() {
     setConsultationState('REVIEW');
   };
 
-  const handleConfirmSpeakerMapping = async (mappings) => {
+  const handleConfirmSpeakerMapping = async (mappings, segmentOverrides = []) => {
     if (!activeConsultation?.rawSttResult) return;
     setIsProcessing(true);
     setProcessingError('');
     setIsApproved(false);
 
     const sttResult = activeConsultation.rawSttResult;
+    // Invalidate previously generated clinical note, prescription, and patient summary
+    // immediately on speaker reassignment so stale unverified results are never retained.
+    setActiveConsultation((prev) =>
+      prev
+        ? {
+            ...prev,
+            extractionStatus: 'NOT_ASSESSED',
+            extractionError: null,
+            hasDoctorSpeech: false,
+            prescriptionIntent: 'NOT_YET_DOCUMENTED',
+            noMedicationPrescribed: false,
+            missingFields: [],
+            lowConfidenceFields: [],
+            clarificationRequired: false,
+            noiseWarning: null,
+            historicalMedications: [],
+            caregiverContext: [],
+            unassignedClinicalFlags: [],
+            sourceEvidence: [],
+            clinicalNote: {
+              chiefComplaint: '',
+              symptomDuration: '',
+              vitals: {
+                bp: '',
+                pulse: '',
+                temperature: '',
+                doctorMeasured: [],
+                patientReported: [],
+                caregiverReported: [],
+                unknownSource: [],
+              },
+              assessment: '',
+              prescription: [],
+            },
+            patientSummary: {
+              language: prev.patientSummary?.language || prev.language,
+              localizedText: '',
+              englishText: '',
+            },
+          }
+        : prev
+    );
+
     try {
-      const mappingResp = await saveSpeakerRoleMapping({
+      const mappingResp = await saveTenantSpeakerMapping({
+        clinicId,
         consultationId: activeConsultation.id,
         consentToken: activeConsultation.consent?.consentToken,
         mappings,
-        segments: sttResult.segments || [],
+        segmentOverrides,
+        clinicianConfirmed: true,
       });
       const roleAttributedSegments = mappingResp.role_attributed_segments || [];
 
       if (providerStatus?.gemini_configured && sttResult.transcript) {
-        const extractResp = await extractClinicalNote({
+        const extractResp = await extractTenantClinicalRecord({
+          clinicId,
           consultationId: activeConsultation.id,
           consentToken: activeConsultation.consent?.consentToken,
-          transcript: sttResult.transcript,
+          languagePreference: selectedLanguage,
           detectedLanguage: sttResult.detected_language,
-          roleAttributedSegments,
-          speakerMappings: mappings,
         });
+        const proc = extractResp.process_response || extractResp;
         setActiveConsultation((prev) => ({
-          ...mapLiveResponseToConsultation(extractResp, prev, sttResult),
+          ...mapLiveResponseToConsultation(proc, prev, sttResult),
+          clinicalRecordVersionId: extractResp.clinical_record_version_id,
+          versionNumber: extractResp.version_number,
           speakerMappings: mappings,
           roleAttributedSegments,
         }));
@@ -451,12 +724,25 @@ export function DashboardPage() {
           speakerMappingConfirmed: true,
           roleAttributedSegments,
           transcript: mapTranscriptionSegments(sttResult, roleAttributedSegments),
+          extractionStatus: !providerStatus?.gemini_configured ? 'FAILED' : 'NOT_ASSESSED',
+          extractionError: !providerStatus?.gemini_configured
+            ? 'Gemini extraction is not configured.'
+            : null,
         }));
       }
       setLastActiveStage('REVIEW');
       setConsultationState('REVIEW');
     } catch (err) {
       setProcessingError(err.message);
+      setActiveConsultation((prev) =>
+        prev
+          ? {
+              ...prev,
+              extractionStatus: 'FAILED',
+              extractionError: err.message,
+            }
+          : prev
+      );
     } finally {
       setIsProcessing(false);
     }
@@ -467,6 +753,7 @@ export function DashboardPage() {
     setActiveConsultation((prev) => ({
       ...prev,
       clinicalNote: updatedNote,
+      extractionError: null,
     }));
   };
 
@@ -479,21 +766,15 @@ export function DashboardPage() {
   };
 
   const handleApprove = async () => {
-    if (unresolvedIssues.length > 0 || !activeConsultation) return;
+    if (!verificationState.canApprove || !activeConsultation) return;
 
-    if (apiHealth?.status === 'ok') {
-      try {
-        setProcessingError('');
-        await approveConsultation({
-          consultationId: activeConsultation.id,
-          patientSummary: activeConsultation.patientSummary,
-          prescription: activeConsultation.clinicalNote.prescription,
-          speakerMappings: activeConsultation.speakerMappings || [],
-        });
-      } catch (err) {
-        setProcessingError(err.message);
-        return;
-      }
+    // Live Mode approval requires a server-issued canonical content_hash from the V2 backend
+    // (`WP-03C.3.3-C` cutover). Never fall back to unauthenticated legacy R1 approval.
+    if (activeConsultation.isLive && !activeConsultation.isDemo) {
+      setProcessingError(
+        'Authenticated V2 clinical approval (with server-returned canonical content_hash), corrections, and TTS synthesis are pending the WP-03C.3.3-C backend cutover. Record remains saved as DRAFT.'
+      );
+      return;
     }
 
     setIsApproved(true);
@@ -530,24 +811,129 @@ export function DashboardPage() {
   };
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-slate-900">
+    <div className="min-h-screen bg-[#FAF7F2] text-[#0F1E2E]">
       <AppHeader
         consultationState={consultationState}
         apiHealth={apiHealth}
         providerStatus={providerStatus}
+        workspaceMode={activeConsultation?.isDemo ? 'DEMO' : workspaceMode}
+        clinicName={clinicName}
+        doctorName={user?.full_name || ''}
       />
 
       <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8">
+        {/* Mode Switcher (only shown at workspace home) */}
+        {consultationState === 'IDLE' && (
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-4 border border-[#E4DDD0] bg-white p-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setWorkspaceMode('LIVE');
+                  setDashboardNotice('');
+                }}
+                className={`cursor-pointer px-4 py-2 text-xs font-semibold uppercase tracking-wider transition-colors ${
+                  workspaceMode === 'LIVE'
+                    ? 'bg-[#0F766E] text-white'
+                    : 'border border-[#E4DDD0] bg-[#FAF7F2] text-[#0F1E2E] hover:border-[#0F766E]'
+                }`}
+              >
+                Live Clinic Mode
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setWorkspaceMode('DEMO');
+                  setDashboardNotice('');
+                }}
+                className={`cursor-pointer px-4 py-2 text-xs font-semibold uppercase tracking-wider transition-colors ${
+                  workspaceMode === 'DEMO'
+                    ? 'bg-[#0F1E2E] text-white'
+                    : 'border border-[#E4DDD0] bg-[#FAF7F2] text-[#0F1E2E] hover:border-[#0F766E]'
+                }`}
+              >
+                Demo Mode (Isolated)
+              </button>
+            </div>
+            <p className="text-xs text-[#4A5A6A]">
+              {workspaceMode === 'LIVE'
+                ? 'Authenticated V2 clinic workflow · Server-issued patient & consultation IDs'
+                : 'Isolated demonstration scenarios · Never writes to real clinic records'}
+            </p>
+          </div>
+        )}
+
         {consultationState === 'IDLE' && dashboardNotice && (
           <div
             role="status"
-            className="mb-6 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-[#D97706]"
+            className="mb-6 border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900"
           >
             {dashboardNotice}
           </div>
         )}
 
-        {consultationState === 'IDLE' && (
+        {consultationState === 'IDLE' && workspaceMode === 'LIVE' && (
+          isRestoring ? (
+            <div className="border border-[#E4DDD0] bg-white p-8 text-center text-sm text-[#4A5A6A]">
+              Verifying authenticated clinic session…
+            </div>
+          ) : !isAuthenticated || !clinicId ? (
+            <div className="border border-[#E4DDD0] bg-white p-8">
+              <div className="flex items-start gap-3">
+                <Lock className="mt-0.5 h-5 w-5 shrink-0 text-[#0F766E]" aria-hidden="true" />
+                <div>
+                  <h2 className="font-editorial text-2xl text-[#0F1E2E]">
+                    Clinic sign-in required for Live Mode
+                  </h2>
+                  <p className="mt-2 max-w-2xl text-sm text-[#4A5A6A]">
+                    Live consultations use authenticated, clinic-scoped V2 APIs and PostgreSQL
+                    persistence. Sign in through the Clinic Portal or switch to isolated Demo Mode
+                    to explore the clinical review workflow.
+                  </p>
+                  <div className="mt-5 flex flex-wrap gap-3">
+                    <Link
+                      to="/clinic/login"
+                      state={{ from: { pathname: '/clinic/dashboard' } }}
+                      className="bg-[#0F766E] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#0D5E58]"
+                    >
+                      Sign In to Clinic Portal
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={() => setWorkspaceMode('DEMO')}
+                      className="cursor-pointer border border-[#E4DDD0] bg-[#FAF7F2] px-5 py-2.5 text-sm font-medium text-[#0F1E2E] hover:border-[#0F766E]"
+                    >
+                      Use Demo Mode
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3 border border-[#0F766E]/25 bg-[#E6EFEA]/60 px-4 py-3 text-xs text-[#0F1E2E]">
+                <span className="inline-flex items-center gap-2 font-medium">
+                  <ShieldCheck className="h-4 w-4 text-[#0F766E]" aria-hidden="true" />
+                  <span>
+                    Active Clinic: <strong>{clinicName || clinicId}</strong> · Role:{' '}
+                    <strong>{activeRole || 'UNKNOWN'}</strong>
+                  </span>
+                </span>
+                <span>Authenticated V2 API boundary active</span>
+              </div>
+              <PatientRegistryPanel
+                clinicId={clinicId}
+                clinicName={clinicName}
+                selectedPatient={selectedPatient}
+                onSelectPatient={setSelectedPatient}
+                onConsultationCreated={handleConsultationCreated}
+                onConsultationRecovered={handleConsultationRecovered}
+              />
+            </div>
+          )
+        )}
+
+        {consultationState === 'IDLE' && workspaceMode === 'DEMO' && (
           <ConsultationDashboard
             selectedLanguage={selectedLanguage}
             onSelectLanguage={setSelectedLanguage}
@@ -688,34 +1074,55 @@ export function DashboardPage() {
 
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
               <div className="space-y-6 lg:col-span-7">
-                <VoiceCorrectionPanel
-                  consultationId={activeConsultation.id}
-                  clinicalNote={activeConsultation.clinicalNote}
-                  selectedLanguage={selectedLanguage}
-                  providerStatus={providerStatus}
-                  auditEvents={activeConsultation.correctionAuditEvents || []}
-                  onCorrectionApplied={(applyResp) => {
-                    setIsApproved(false);
-                    setActiveConsultation((prev) => ({
-                      ...prev,
-                      clinicalNote: applyResp.updated_clinical_note,
-                      noiseWarning: applyResp.clarification_required
-                        ? 'Updated field requires clinician verification before approval.'
-                        : null,
-                      correctionAuditEvents: [
-                        ...(prev.correctionAuditEvents || []),
-                        applyResp.audit_event,
-                      ],
-                    }));
-                  }}
-                />
+                {activeConsultation.isDemo ? (
+                  <VoiceCorrectionPanel
+                    consultationId={activeConsultation.id}
+                    clinicalNote={activeConsultation.clinicalNote}
+                    selectedLanguage={selectedLanguage}
+                    providerStatus={providerStatus}
+                    auditEvents={activeConsultation.correctionAuditEvents || []}
+                    onCorrectionApplied={(applyResp) => {
+                      setIsApproved(false);
+                      setActiveConsultation((prev) => ({
+                        ...prev,
+                        clinicalNote: applyResp.updated_clinical_note,
+                        noiseWarning: applyResp.clarification_required
+                          ? 'Updated field requires clinician verification before approval.'
+                          : null,
+                        correctionAuditEvents: [
+                          ...(prev.correctionAuditEvents || []),
+                          applyResp.audit_event,
+                        ],
+                      }));
+                    }}
+                  />
+                ) : (
+                  <div
+                    role="status"
+                    className="flex items-start gap-2.5 border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950"
+                  >
+                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
+                    <p>
+                      <strong>Pending V2 backend cutover (WP-03C.3.3-C):</strong> Authenticated
+                      voice/manual corrections, server-returned canonical{' '}
+                      <code>content_hash</code> for doctor approval, approval-gated TTS synthesis,
+                      and persistent patient communication are not yet enabled in Live Mode. No
+                      legacy unauthenticated endpoints are called.
+                    </p>
+                  </div>
+                )}
                 <ClinicalNoteCard
                   clinicalNote={activeConsultation.clinicalNote}
                   sourceEvidence={activeConsultation.sourceEvidence || []}
                   clinicalContext={{
                     historicalMedications: activeConsultation.historicalMedications || [],
+                    allergies: activeConsultation.allergies || [],
+                    medicalHistory: activeConsultation.medicalHistory || [],
                     caregiverContext: activeConsultation.caregiverContext || [],
                     unassignedClinicalFlags: activeConsultation.unassignedClinicalFlags || [],
+                    fieldProvenance: activeConsultation.fieldProvenance || {},
+                    prescriptionIntent: activeConsultation.prescriptionIntent,
+                    isApproved,
                   }}
                   onUpdateClinicalNote={handleUpdateClinicalNote}
                 />
@@ -724,6 +1131,7 @@ export function DashboardPage() {
                 <PatientSummaryCard
                   patientSummary={activeConsultation.patientSummary}
                   onUpdateSummary={handleUpdatePatientSummary}
+                  verificationState={verificationState}
                   unresolvedIssues={unresolvedIssues}
                   noiseWarning={activeConsultation.noiseWarning}
                   isApproved={isApproved}

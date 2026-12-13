@@ -1,4 +1,4 @@
-import { getLanguageLabel } from '../data/languages';
+import { getLanguageLabel } from '../data/languages.js';
 
 /**
  * Build a structured, clinician-approved patient care summary without inventing missing fields.
@@ -10,53 +10,83 @@ export function buildStructuredPatientCareSummary(consultation) {
   const note = consultation.clinicalNote || {};
   const rxList = note.prescription || [];
 
+  const localized = (summary.localizedText || '').trim();
+  const english = (summary.englishText || '').trim();
+
   const lines = [
-    `*NidanFlow — Approved Patient Care Summary*`,
+    '*NidanFlow — Approved Patient Care Summary*',
     `Consultation: ${consultation.title || 'Clinical Consultation'}`,
     `Language: ${getLanguageLabel(summary.language)}`,
-    '',
-    '*1. Consultation Explanation*',
-    summary.localizedText ? summary.localizedText.trim() : 'Not provided',
   ];
 
-  if (summary.englishText && summary.englishText.trim()) {
-    lines.push(`English Reference: ${summary.englishText.trim()}`);
+  if (note.chiefComplaint?.trim()) {
+    lines.push(`Complaint: ${note.chiefComplaint.trim()}`);
+  }
+  if (note.assessment?.trim()) {
+    lines.push(`Assessment: ${note.assessment.trim()}`);
+  }
+
+  lines.push('', '*1. Consultation Explanation*', localized || 'Clinician input required.');
+
+  if (english && english !== localized) {
+    lines.push('', '*English Reference*', english);
   }
 
   lines.push('', '*2. Approved Medications*');
   if (rxList.length === 0) {
-    lines.push('- No medication prescribed.');
+    lines.push(
+      consultation.prescriptionIntent === 'NO_MEDICATION_PRESCRIBED' ||
+        consultation.noMedicationPrescribed
+        ? '- No medication prescribed (explicit clinician decision).'
+        : '- No medication prescribed.'
+    );
   } else {
     rxList.forEach((item, idx) => {
       const name = (item.medicine || '').trim() || `Medication #${idx + 1}`;
       const details = [
         item.dosage ? `Dosage: ${item.dosage.trim()}` : null,
-        item.frequency ? `Timing/Frequency: ${item.frequency.trim()}` : null,
+        item.frequency ? `Frequency: ${item.frequency.trim()}` : null,
         item.duration ? `Duration: ${item.duration.trim()}` : null,
       ]
         .filter(Boolean)
         .join(' | ');
-      lines.push(`- ${name}${details ? ` (${details})` : ''}`);
+      const sourceLabel =
+        item.entrySource === 'CLINICIAN_ENTERED'
+          ? 'Clinician-Entered'
+          : item.entrySource === 'CLINICIAN_EDITED'
+          ? 'Clinician-Edited'
+          : item.entrySource === 'AI_EXTRACTED'
+          ? 'AI-Extracted'
+          : null;
+      lines.push(
+        `- ${name}${details ? ` — ${details}` : ''}${sourceLabel ? ` [${sourceLabel}]` : ''}`
+      );
     });
   }
 
-  lines.push('', '*3. Diet & Lifestyle Advice*');
-  lines.push(
-    note.lifestyleAdvice?.trim() ||
-      summary.lifestyleAdvice?.trim() ||
-      'Not separately specified (follow the approved explanation above).'
-  );
+  const dietAdvice = (
+    note.dietLifestyleInstructions ||
+    note.lifestyleAdvice ||
+    summary.lifestyleAdvice ||
+    ''
+  ).trim();
+  if (dietAdvice) {
+    lines.push('', '*3. Diet & Lifestyle Advice*', dietAdvice);
+  }
 
-  lines.push('', '*4. Warning Signs & Precautions*');
-  lines.push(
-    note.precautions?.trim() ||
-      summary.precautions?.trim() ||
-      'Not separately specified; seek medical care if symptoms worsen.'
-  );
+  const precautions = (note.precautions || summary.precautions || '').trim();
+  if (precautions) {
+    lines.push('', '*4. Precautions*', precautions);
+  }
 
-  if (note.followUp?.trim() || summary.followUp?.trim()) {
-    lines.push('', '*5. Follow-Up Instructions*');
-    lines.push((note.followUp || summary.followUp).trim());
+  const followUp = (
+    note.followUpInstructions ||
+    note.followUp ||
+    summary.followUp ||
+    ''
+  ).trim();
+  if (followUp) {
+    lines.push('', '*5. Follow-Up Instructions*', followUp);
   }
 
   return lines.join('\n');

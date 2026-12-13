@@ -322,7 +322,19 @@ export function RecordingPanel({
 
         streamRef.current = stream;
         startWebAudioVad(stream);
-        const recorder = new MediaRecorder(stream);
+        const preferredMimeTypes = [
+          'audio/webm;codecs=opus',
+          'audio/webm',
+          'audio/ogg;codecs=opus',
+          'audio/mp4',
+        ];
+        const supportedMimeType =
+          typeof MediaRecorder.isTypeSupported === 'function'
+            ? preferredMimeTypes.find((type) => MediaRecorder.isTypeSupported(type)) || ''
+            : '';
+        const recorder = supportedMimeType
+          ? new MediaRecorder(stream, { mimeType: supportedMimeType })
+          : new MediaRecorder(stream);
         mediaRecorderRef.current = recorder;
 
         recorder.ondataavailable = (event) => {

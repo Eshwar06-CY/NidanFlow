@@ -71,6 +71,8 @@ export function SpeakerMappingPanel({
     });
     return initial;
   });
+  const [segmentOverrides, setSegmentOverrides] = useState({});
+  const [showSegmentOverrides, setShowSegmentOverrides] = useState(() => speakerGroups.length === 1);
 
   const validationError = useMemo(() => {
     const roles = Object.values(roleBySpeaker);
@@ -92,13 +94,29 @@ export function SpeakerMappingPanel({
     }));
   };
 
+  const handleSegmentOverrideChange = (segmentId, role) => {
+    setSegmentOverrides((prev) => {
+      const next = { ...prev };
+      if (!role || role === 'INHERIT') {
+        delete next[segmentId];
+      } else {
+        next[segmentId] = role;
+      }
+      return next;
+    });
+  };
+
   const handleSubmit = () => {
     if (validationError || isSubmitting) return;
     const mappings = speakerGroups.map((g) => ({
       speaker_id: g.speakerId,
       assigned_role: roleBySpeaker[g.speakerId] || 'UNKNOWN',
     }));
-    onConfirm(mappings);
+    const overridesList = Object.entries(segmentOverrides).map(([segment_id, assigned_role]) => ({
+      segment_id,
+      assigned_role,
+    }));
+    onConfirm(mappings, overridesList);
   };
 
   const hasSpeakers = diarizationAvailable && speakerGroups.length > 0;
@@ -155,6 +173,15 @@ export function SpeakerMappingPanel({
         >
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{validationError}</span>
+        </div>
+      )}
+
+      {hasSpeakers && speakerGroups.length === 1 && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-[#D97706]">
+          <strong>Single Acoustic Speaker Detected ({speakerGroups[0].speakerId}):</strong> Only one
+          speaker was identified in this recording. If one person spoke both roles or the provider
+          merged two voices, select the primary role above and override individual segments below
+          before extraction.
         </div>
       )}
 
@@ -240,31 +267,61 @@ export function SpeakerMappingPanel({
 
       {segments.length > 0 && (
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-          <h3 className="mb-3 text-sm font-semibold text-slate-900">
-            Role-Attributed Transcript Preview
-          </h3>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-slate-900">
+              Role-Attributed Transcript Preview
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowSegmentOverrides((prev) => !prev)}
+              className="cursor-pointer rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:border-[#0F766E] hover:text-[#0F766E]"
+            >
+              {showSegmentOverrides ? 'Hide Segment Overrides' : 'Override Individual Segments'}
+            </button>
+          </div>
           <div className="max-h-72 space-y-2 overflow-y-auto pr-1 text-sm">
             {segments.map((seg) => {
-              const role = seg.speaker_id
+              const speakerRole = seg.speaker_id
                 ? roleBySpeaker[seg.speaker_id] || 'UNKNOWN'
                 : 'UNKNOWN';
+              const overrideRole = segmentOverrides[seg.segment_id];
+              const role = overrideRole || speakerRole;
               return (
                 <div
                   key={seg.segment_id}
-                  className="flex flex-wrap items-baseline gap-2 rounded-xl border border-slate-100 bg-slate-50 px-3 py-2"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50 px-3 py-2"
                 >
-                  <span className="font-mono text-xs text-slate-400">
-                    [{formatTimeRange(seg.start_time, seg.end_time)}]
-                  </span>
-                  <span
-                    className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                      ROLE_BADGE_STYLES[role] || ROLE_BADGE_STYLES.UNKNOWN
-                    }`}
-                  >
-                    {role}
-                    {seg.speaker_id ? ` (${seg.speaker_id})` : ''}
-                  </span>
-                  <span className="text-slate-800">{seg.text}</span>
+                  <div className="flex flex-wrap items-baseline gap-2">
+                    <span className="font-mono text-xs text-slate-400">
+                      [{formatTimeRange(seg.start_time, seg.end_time)}]
+                    </span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                        ROLE_BADGE_STYLES[role] || ROLE_BADGE_STYLES.UNKNOWN
+                      }`}
+                    >
+                      {role}
+                      {seg.speaker_id ? ` (${seg.speaker_id})` : ''}
+                      {overrideRole ? ' • Override' : ''}
+                    </span>
+                    <span className="text-slate-800">{seg.text}</span>
+                  </div>
+
+                  {showSegmentOverrides && (
+                    <select
+                      aria-label={`Override role for ${seg.segment_id}`}
+                      value={overrideRole || 'INHERIT'}
+                      onChange={(e) => handleSegmentOverrideChange(seg.segment_id, e.target.value)}
+                      className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 focus:border-[#0F766E] focus:outline-none"
+                    >
+                      <option value="INHERIT">Inherit ({speakerRole})</option>
+                      {ROLE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.value}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
               );
             })}
