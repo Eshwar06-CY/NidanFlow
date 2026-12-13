@@ -49,7 +49,13 @@ def test_role_permission_matrix_least_privilege():
     assert Permission.CLINICAL_NOTE_WRITE not in admin_perms
 
     doc_perms = ROLE_PERMISSIONS[StaffRole.DOCTOR]
+    # DOCTOR inherits EVERY CLINIC_ADMIN permission centrally
+    assert admin_perms.issubset(doc_perms)
+    assert Permission.CLINIC_ADMINISTER in doc_perms
+    assert Permission.AUDIT_READ in doc_perms
+    assert Permission.ORG_ADMINISTER not in doc_perms
     assert Permission.CONSULTATION_WRITE in doc_perms
+    assert Permission.CLINICAL_NOTE_READ in doc_perms
     assert Permission.CLINICAL_NOTE_WRITE in doc_perms
     assert Permission.CLINICAL_APPROVE in doc_perms
     assert Permission.CLINICAL_CORRECTION_CONFIRM in doc_perms
@@ -273,4 +279,29 @@ def test_clinic_admin_register_own_clinic_and_restrictions(admin_env):
             "schedule_text": "Tomorrow",
             "idempotency_key": "admin-block-1",
         },
+    ).status_code == 403
+
+    # 10. DOCTOR can perform CLINIC_ADMIN operations (register patient, create consultation)
+    #     within its own clinic AND cannot access Clinic B's patient (404 / 403 on spoofed header)
+    h_doc_a = admin_env["headers"]("doc_a", admin_env["c1"].id)
+    h_doc_spoof_b = admin_env["headers"]("doc_a", admin_env["c2"].id)
+    doc_reg = client.post(
+        "/api/v2/clinics/current/patients",
+        headers=h_doc_a,
+        json={"full_name": "Doctor Registered Patient", "preferred_language": "kn"},
+    )
+    assert doc_reg.status_code == 201, doc_reg.text
+    doc_cons = client.post(
+        "/api/v2/clinics/current/consultations",
+        headers=h_doc_a,
+        json={"patient_id": doc_reg.json()["patient_id"], "consultation_type": "OPD"},
+    )
+    assert doc_cons.status_code == 201, doc_cons.text
+    assert client.get(
+        f"/api/v2/clinics/current/patients/{pat_b_id}",
+        headers=h_doc_a,
+    ).status_code == 404
+    assert client.get(
+        f"/api/v2/clinics/current/patients/{pat_b_id}",
+        headers=h_doc_spoof_b,
     ).status_code == 403

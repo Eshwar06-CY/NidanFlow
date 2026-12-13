@@ -41,30 +41,35 @@ class Permission(str, Enum):
     ORG_ADMINISTER = "ORG_ADMINISTER"
 
 
+_CLINIC_ADMIN_PERMISSIONS: frozenset[Permission] = frozenset({
+    Permission.CLINIC_ADMINISTER,
+    Permission.PATIENT_READ,
+    Permission.PATIENT_WRITE,
+    Permission.CONSULTATION_READ,
+    Permission.CONSULTATION_WRITE,
+    Permission.AUDIT_READ,
+})
+
+_DOCTOR_CLINICAL_PERMISSIONS: frozenset[Permission] = frozenset({
+    Permission.PATIENT_READ,
+    Permission.PATIENT_WRITE,
+    Permission.CONSULTATION_READ,
+    Permission.CONSULTATION_WRITE,
+    Permission.CLINICAL_NOTE_READ,
+    Permission.CLINICAL_NOTE_WRITE,
+    Permission.CLINICAL_APPROVE,
+    Permission.CLINICAL_CORRECTION_CONFIRM,
+})
+
 ROLE_PERMISSIONS: dict[StaffRole, frozenset[Permission]] = {
     StaffRole.ORGANIZATION_ADMIN: frozenset({
         Permission.ORG_ADMINISTER,
         Permission.CLINIC_ADMINISTER,
         Permission.AUDIT_READ,
     }),
-    StaffRole.CLINIC_ADMIN: frozenset({
-        Permission.CLINIC_ADMINISTER,
-        Permission.PATIENT_READ,
-        Permission.PATIENT_WRITE,
-        Permission.CONSULTATION_READ,
-        Permission.CONSULTATION_WRITE,
-        Permission.AUDIT_READ,
-    }),
-    StaffRole.DOCTOR: frozenset({
-        Permission.PATIENT_READ,
-        Permission.PATIENT_WRITE,
-        Permission.CONSULTATION_READ,
-        Permission.CONSULTATION_WRITE,
-        Permission.CLINICAL_NOTE_READ,
-        Permission.CLINICAL_NOTE_WRITE,
-        Permission.CLINICAL_APPROVE,
-        Permission.CLINICAL_CORRECTION_CONFIRM,
-    }),
+    StaffRole.CLINIC_ADMIN: _CLINIC_ADMIN_PERMISSIONS,
+    # DOCTOR centrally inherits all CLINIC_ADMIN permissions plus all clinical permissions.
+    StaffRole.DOCTOR: _CLINIC_ADMIN_PERMISSIONS | _DOCTOR_CLINICAL_PERMISSIONS,
     StaffRole.CLINICAL_STAFF: frozenset({
         Permission.PATIENT_READ,
         Permission.CONSULTATION_READ,
